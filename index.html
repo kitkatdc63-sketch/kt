@@ -741,11 +741,17 @@
     }
 
     const EduCloudSync = {
+      normalizeKey(key) {
+        if (!key || !key.trim()) return '';
+        const trimmed = key.trim();
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed);
+        return isUuid ? trimmed.toLowerCase() : trimmed.toUpperCase();
+      },
       getSyncKey() {
         const urlParams = new URLSearchParams(window.location.search);
         const paramKey = urlParams.get('sync');
         if (paramKey && paramKey.trim()) {
-          const clean = paramKey.trim().toUpperCase();
+          const clean = this.normalizeKey(paramKey);
           localStorage.setItem(SK.syncKey, clean);
           return clean;
         }
@@ -754,13 +760,12 @@
           saved = 'DLS-' + Math.random().toString(36).substring(2, 8).toUpperCase();
           localStorage.setItem(SK.syncKey, saved);
         }
-        return saved;
+        return this.normalizeKey(saved);
       },
       setSyncKey(key) {
-        if (key && key.trim()) {
-          const trimmed = key.trim();
-          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed);
-          localStorage.setItem(SK.syncKey, isUuid ? trimmed.toLowerCase() : trimmed.toUpperCase());
+        const clean = this.normalizeKey(key);
+        if (clean) {
+          localStorage.setItem(SK.syncKey, clean);
         }
       },
       async push(syncData, syncKey) {
@@ -2304,17 +2309,24 @@
         try { return JSON.parse(localStorage.getItem(SK.notes)) || {}; } catch (e) { return {}; }
       });
 
-      const [syncKey, setSyncKey] = useState(() => EduCloudSync.getSyncKey());
+      const [syncKey, setSyncKey] = useState(() => {
+        try { return localStorage.getItem(SK.syncKey) || ''; } catch (e) { return ''; }
+      });
       const [syncStatus, setSyncStatus] = useState('synced');
       const [lastSyncedTime, setLastSyncedTime] = useState(null);
       const [cloudId, setCloudId] = useState(() => {
-        const key = EduCloudSync.getSyncKey();
-        const urlCid = urlParams.get('cid');
-        if (urlCid) {
-          localStorage.setItem(SK.cloudObjPrefix + key, urlCid);
-          return urlCid;
+        try {
+          const key = localStorage.getItem(SK.syncKey);
+          if (!key) return '';
+          const urlCid = urlParams.get('cid');
+          if (urlCid) {
+            localStorage.setItem(SK.cloudObjPrefix + key, urlCid);
+            return urlCid;
+          }
+          return localStorage.getItem(SK.cloudObjPrefix + key) || '';
+        } catch (e) {
+          return '';
         }
-        return localStorage.getItem(SK.cloudObjPrefix + key) || '';
       });
       const [copySuccess, setCopySuccess] = useState(false);
       const [customWebUrl, setCustomWebUrl] = useState(() => localStorage.getItem(SK.customWebUrl) || '');
@@ -2611,6 +2623,8 @@
             setSyncKey(session.user.id);
             EduCloudSync.setSyncKey(session.user.id);
           } else if (event === 'SIGNED_OUT') {
+            resetAllStudentMemoryState();
+            EduNotesDB.clear();
             setCurrentUser(null);
           }
         });
@@ -2621,14 +2635,75 @@
         };
       }, []);
 
+      const extractCloudNotes = (cloudData) => {
+        if (!cloudData || typeof cloudData !== 'object') return null;
+        if (cloudData.notes !== undefined) {
+          return (cloudData.notes && typeof cloudData.notes === 'object' && !Array.isArray(cloudData.notes)) ? cloudData.notes : null;
+        }
+        // Legacy notes-only payload (no sync envelope metadata keys)
+        const envelopeKeys = ['syncKey', 'updatedAt', 'leitnerBoxes', 'gamification', 'flagged', 'userAnswers', 'currentIndex', 'studentInfo'];
+        if (envelopeKeys.some(k => k in cloudData)) return null;
+        return !Array.isArray(cloudData) ? cloudData : null;
+      };
+
+      const hydratePracticeStatesFromUserAnswers = (answersObj) => {
+        if (!answersObj || typeof answersObj !== 'object') return;
+        const nextBlanks = {};
+        const nextTfSel = {};
+        const nextTfSub = {};
+        const nextPairs = {};
+        const nextOrd = {};
+        const nextOrdSub = {};
+        Object.entries(answersObj).forEach(([idStr, ans]) => {
+          if (ans === undefined || ans === null) return;
+          const q = RAW_QUESTIONS.find(item => String(item.id) === String(idStr));
+          if (!q) return;
+          if (q.type === 'fill_blank' && typeof ans === 'object' && typeof ans.val === 'string') {
+            nextBlanks[q.id] = ans.val;
+          } else if (q.type === 'true_false_study' && typeof ans === 'object' && ans.selections && typeof ans.selections === 'object') {
+            nextTfSel[q.id] = ans.selections;
+            nextTfSub[q.id] = true;
+          } else if (q.type === 'matching' && typeof ans === 'object' && !Array.isArray(ans)) {
+            nextPairs[q.id] = ans;
+          } else if (q.type === 'ordering' && typeof ans === 'object' && Array.isArray(ans.order)) {
+            nextOrd[q.id] = ans.order;
+            nextOrdSub[q.id] = true;
+          }
+        });
+        if (Object.keys(nextBlanks).length > 0) setBlankInputs(prev => ({ ...prev, ...nextBlanks }));
+        if (Object.keys(nextTfSel).length > 0) setTfSelections(prev => ({ ...prev, ...nextTfSel }));
+        if (Object.keys(nextTfSub).length > 0) setTfSubmitted(prev => ({ ...prev, ...nextTfSub }));
+        if (Object.keys(nextPairs).length > 0) setCurrentPairs(prev => ({ ...prev, ...nextPairs }));
+        if (Object.keys(nextOrd).length > 0) setOrderingOrders(prev => ({ ...prev, ...nextOrd }));
+        if (Object.keys(nextOrdSub).length > 0) setOrderingSubmitted(prev => ({ ...prev, ...nextOrdSub }));
+      };
+
+      const buildSyncPayload = (overrides = {}) => {
+        const studentInfo = currentUser ? {
+          fullName: currentUser.user_metadata?.full_name || 'Sinh viên',
+          studentId: currentUser.user_metadata?.student_id || 'D4A',
+          email: currentUser.email
+        } : null;
+        return {
+          notes,
+          leitnerBoxes,
+          gamification,
+          flagged,
+          userAnswers,
+          currentIndex: practiceIndex,
+          studentInfo,
+          ...overrides
+        };
+      };
+
       useEffect(() => {
         if (!currentUser) return;
         const userKey = currentUser.id;
         setSyncStatus('syncing');
         EduCloudSync.pull(userKey).then((cloudData) => {
           if (cloudData) {
-            const cloudNotes = cloudData.notes || cloudData;
-            if (cloudNotes && typeof cloudNotes === 'object') {
+            const cloudNotes = extractCloudNotes(cloudData);
+            if (cloudNotes) {
               setNotes(prev => {
                 const merged = { ...prev, ...cloudNotes };
                 Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
@@ -2660,9 +2735,15 @@
               });
             }
             if (cloudData.flagged) setFlagged(prev => ({ ...prev, ...cloudData.flagged }));
-            if (cloudData.userAnswers) setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+            if (cloudData.userAnswers) {
+              setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+              hydratePracticeStatesFromUserAnswers(cloudData.userAnswers);
+            }
             if (cloudData.currentIndex !== undefined && cloudData.currentIndex !== null) {
-              setPracticeIndex(cloudData.currentIndex);
+              const idxNum = Number(cloudData.currentIndex);
+              if (Number.isInteger(idxNum)) {
+                setPracticeIndex(Math.max(0, Math.min(RAW_QUESTIONS.length - 1, idxNum)));
+              }
             }
             setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
           }
@@ -2670,63 +2751,123 @@
         }).catch(() => setSyncStatus('synced'));
       }, [currentUser?.id]);
 
+      function resetAllStudentMemoryState() {
+        if (syncTimeoutRef.current) {
+          clearTimeout(syncTimeoutRef.current);
+          syncTimeoutRef.current = null;
+        }
+        if (spacedAdvanceTimerRef.current) {
+          clearTimeout(spacedAdvanceTimerRef.current);
+          spacedAdvanceTimerRef.current = null;
+        }
+
+        Object.values(SK).forEach(k => {
+          if (k !== SK.darkMode) {
+            try { localStorage.removeItem(k); } catch (e) {}
+          }
+        });
+        try {
+          localStorage.removeItem('eduquiz_student_session');
+          localStorage.removeItem('eduquiz_dls_student_session');
+        } catch (e) {}
+
+        setSyncKey('');
+        setIsStudentPopoverOpen(false);
+        setMode('practice');
+        setSelectedChapter('all');
+        setMatrixChapterFilter('all');
+        setActivePracticeFilter(null);
+        setActiveLabFilter(null);
+        setPracticeQuestions([...RAW_QUESTIONS]);
+        setPracticeIndex(0);
+
+        setUserAnswers({});
+        setFlagged({});
+        setBlankInputs({});
+        setTfSelections({});
+        setTfSubmitted({});
+        setCurrentPairs({});
+        setOrderingOrders({});
+        setOrderingSubmitted({});
+        setSelectedLeft(null);
+        setShowHint({});
+        setShowStudyExplanation({});
+
+        setExamRunning(false);
+        setExamSubmitted(false);
+        setExamQuestions([]);
+        setExamIndex(0);
+        setExamAnswers({});
+        setExamBlankInputs({});
+        setExamTfSelections({});
+        setExamPairs({});
+        setExamOrderingOrders({});
+        setExamStudyNotes({});
+        setIsExamConfirmOpen(false);
+
+        setSpacedSessionRunning(false);
+        setSpacedQuestions([]);
+        setSpacedIndex(0);
+        setSpacedAnswers({});
+        setSpacedBlankInputs({});
+        setSpacedTfSelections({});
+        setSpacedTfSubmitted({});
+        setSpacedPairs({});
+        setSpacedOrderingOrders({});
+        setSpacedOrderingSubmitted({});
+
+        setIsMatrixOpen(false);
+        setIsSyncOpen(false);
+        setIsProfileOpen(false);
+        setIsLabRefOpen(false);
+        setIsHandbookOpen(false);
+        setIsTimerModalOpen(false);
+        setIsToolsMenuOpen(false);
+        setIsNoteOpen(false);
+
+        setLeitnerBoxes({ box1: [], box2: [], box3: [] });
+        setGamification({ exp: 0, bestStreak: 0, totalAnswered: 0, totalCorrect: 0 });
+        setNotes({});
+      };
+
       const handleLogout = async () => {
         if (window.confirm('Bạn có chắc chắn muốn đăng xuất? Tiến độ học tập sẽ được lưu vào đám mây và dọn sạch bộ nhớ tạm trên máy tính.')) {
+          if (syncTimeoutRef.current) {
+            clearTimeout(syncTimeoutRef.current);
+            syncTimeoutRef.current = null;
+          }
+          if (spacedAdvanceTimerRef.current) {
+            clearTimeout(spacedAdvanceTimerRef.current);
+            spacedAdvanceTimerRef.current = null;
+          }
+
+          const sb = getSupabaseClient();
           try {
-            const sb = getSupabaseClient();
             if (sb && currentUser) {
-              const studentInfo = {
-                fullName: currentUser.user_metadata?.full_name || 'Sinh viên',
-                studentId: currentUser.user_metadata?.student_id || 'D4A',
-                email: currentUser.email
-              };
-              await EduCloudSync.push({
-                notes,
-                leitnerBoxes,
-                gamification,
-                flagged,
-                userAnswers,
-                currentIndex: practiceIndex,
-                studentInfo
-              }, currentUser.id);
-              await sb.auth.signOut();
+              await EduCloudSync.push(buildSyncPayload(), currentUser.id);
             }
           } catch (e) {
             console.warn('Sign out push error:', e);
           }
 
+          // Wipe IndexedDB, localStorage, and all in-memory React states BEFORE signing out
+          // so AuthScreen never renders with stale previous-student state still in memory.
           await EduNotesDB.clear();
-
-          Object.values(SK).forEach(k => {
-            if (k !== SK.darkMode) {
-              try { localStorage.removeItem(k); } catch (e) {}
-            }
-          });
-          try {
-            localStorage.removeItem('eduquiz_student_session');
-            localStorage.removeItem('eduquiz_dls_student_session');
-          } catch (e) {}
-
+          resetAllStudentMemoryState();
           setCurrentUser(null);
-          setIsStudentPopoverOpen(false);
-          setUserAnswers({});
-          setFlagged({});
-          setBlankInputs({});
-          setTfSelections({});
-          setTfSubmitted({});
-          setCurrentPairs({});
-          setOrderingOrders({});
-          setOrderingSubmitted({});
-          setLeitnerBoxes({ box1: [], box2: [], box3: [] });
-          setPracticeIndex(0);
-          setGamification({ exp: 0, bestStreak: 0, totalAnswered: 0, totalCorrect: 0 });
-          setNotes({});
+
+          try {
+            if (sb) await sb.auth.signOut();
+          } catch (e) {
+            console.warn('Sign out error:', e);
+          }
           SoundFX.tick();
         }
       };
 
       // --- INDEXEDDB & CLOUD SYNC HYDRATION ---
       useEffect(() => {
+        if (!currentUser) return;
         EduNotesDB.getAll().then((localNotes) => {
           if (localNotes && Object.keys(localNotes).length > 0) setNotes(localNotes);
           const curKey = EduCloudSync.getSyncKey();
@@ -2741,8 +2882,8 @@
             setSyncStatus('syncing');
             EduCloudSync.pull(curKey).then((cloudData) => {
               if (cloudData) {
-                const cloudNotes = cloudData.notes || cloudData;
-                if (cloudNotes && typeof cloudNotes === 'object') {
+                const cloudNotes = extractCloudNotes(cloudData);
+                if (cloudNotes) {
                   setNotes(prev => {
                     const merged = { ...prev, ...cloudNotes };
                     Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
@@ -2772,14 +2913,17 @@
                   });
                 }
                 if (cloudData.flagged) setFlagged(prev => ({ ...prev, ...cloudData.flagged }));
-                if (cloudData.userAnswers) setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+                if (cloudData.userAnswers) {
+                  setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+                  hydratePracticeStatesFromUserAnswers(cloudData.userAnswers);
+                }
                 setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
               }
               setSyncStatus('synced');
             }).catch(() => setSyncStatus('synced'));
           }
         });
-      }, []);
+      }, [currentUser?.id]);
 
       useEffect(() => {
         if (isSyncOpen) {
@@ -3687,10 +3831,11 @@
       const handleSaveAndSync = (updatedNotes) => {
         setNotes(updatedNotes);
         try { localStorage.setItem(SK.notes, JSON.stringify(updatedNotes)); } catch (e) {}
+        if (!currentUser || !syncKey) return;
         setSyncStatus('syncing');
         if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
         syncTimeoutRef.current = setTimeout(async () => {
-          const ok = await EduCloudSync.push({ notes: updatedNotes, leitnerBoxes, gamification, flagged, userAnswers }, syncKey);
+          const ok = await EduCloudSync.push(buildSyncPayload({ notes: updatedNotes }), syncKey);
           setSyncStatus('synced');
           if (ok) {
             setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
@@ -3702,10 +3847,11 @@
 
       // Realtime Cloud Auto-Sync for Quiz Answers & Leitner Spaced Boxes
       useEffect(() => {
+        if (!currentUser || !syncKey) return;
         if (!userAnswers || Object.keys(userAnswers).length === 0) return;
         setSyncStatus('syncing');
         const autoSyncTimer = setTimeout(async () => {
-          const ok = await EduCloudSync.push({ notes, leitnerBoxes, gamification, flagged, userAnswers }, syncKey);
+          const ok = await EduCloudSync.push(buildSyncPayload(), syncKey);
           if (ok) {
             setSyncStatus('synced');
             setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
@@ -3714,7 +3860,7 @@
           }
         }, 800);
         return () => clearTimeout(autoSyncTimer);
-      }, [userAnswers, leitnerBoxes]);
+      }, [userAnswers, leitnerBoxes, currentUser, syncKey]);
 
       const handleUpdateNoteText = (qId, text) => {
         const updated = { ...(notes[qId] || {}), text, images: notes[qId]?.images || [], updatedAt: Date.now() };
@@ -3773,15 +3919,15 @@
 
       const handleConnectOtherKey = async () => {
         if (!inputSyncKey.trim()) { alert('Vui lòng nhập Mã đồng bộ!'); return; }
-        const cleanKey = inputSyncKey.trim().toUpperCase();
+        const cleanKey = EduCloudSync.normalizeKey(inputSyncKey);
         setSyncKey(cleanKey);
         EduCloudSync.setSyncKey(cleanKey);
         setSyncStatus('syncing');
         SoundFX.tick();
         const cloudData = await EduCloudSync.pull(cleanKey);
         if (cloudData) {
-          const cloudNotes = cloudData.notes || cloudData;
-          if (cloudNotes && typeof cloudNotes === 'object') {
+          const cloudNotes = extractCloudNotes(cloudData);
+          if (cloudNotes) {
             setNotes(prev => {
               const merged = { ...prev, ...cloudNotes };
               Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
@@ -3789,7 +3935,10 @@
             });
           }
           if (cloudData.flagged) setFlagged(prev => ({ ...prev, ...cloudData.flagged }));
-          if (cloudData.userAnswers) setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+          if (cloudData.userAnswers) {
+            setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+            hydratePracticeStatesFromUserAnswers(cloudData.userAnswers);
+          }
           if (cloudData.leitnerBoxes) {
             setLeitnerBoxes(cloudData.leitnerBoxes);
             try { localStorage.setItem(SK.leitnerBoxes, JSON.stringify(cloudData.leitnerBoxes)); } catch (e) {}
@@ -3808,14 +3957,19 @@
       };
 
       const handleManualSyncNow = async () => {
+        if (!syncKey) return;
         setSyncStatus('syncing');
         SoundFX.tick();
-        await EduCloudSync.push({ notes, leitnerBoxes, gamification, flagged, userAnswers }, syncKey);
+        const ok = await EduCloudSync.push(buildSyncPayload(), syncKey);
         const cid = localStorage.getItem(SK.cloudObjPrefix + syncKey);
         if (cid) setCloudId(cid);
         setSyncStatus('synced');
-        setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
-        setShuffleToast('☁️ Đã đồng bộ dữ liệu lên đám mây!');
+        if (ok) {
+          setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
+          setShuffleToast('☁️ Đã đồng bộ dữ liệu lên đám mây!');
+        } else {
+          setShuffleToast('⚠️ Không thể đồng bộ lên đám mây. Vui lòng kiểm tra kết nối mạng!');
+        }
       };
 
       const handleExportBackup = () => {
@@ -3856,7 +4010,10 @@
               handleSaveAndSync(merged);
             }
             if (parsed.flagged) setFlagged(prev => ({ ...prev, ...parsed.flagged }));
-            if (parsed.userAnswers) setUserAnswers(prev => ({ ...prev, ...parsed.userAnswers }));
+            if (parsed.userAnswers) {
+              setUserAnswers(prev => ({ ...prev, ...parsed.userAnswers }));
+              hydratePracticeStatesFromUserAnswers(parsed.userAnswers);
+            }
             if (parsed.leitnerBoxes) {
               setLeitnerBoxes(parsed.leitnerBoxes);
               try { localStorage.setItem(SK.leitnerBoxes, JSON.stringify(parsed.leitnerBoxes)); } catch (e) {}
@@ -3967,7 +4124,7 @@
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-      }, [safeIndex, currentQ, currentOptions, mode, examRunning, examSubmitted, isLabRefOpen, isHandbookOpen, isMatrixOpen, isTimerModalOpen, isTimeoutModalOpen, isProfileOpen, isSyncOpen, isExamConfirmOpen, timerConfig, questionOptionsOrder, questionStatementsOrder, questionMatchingRightOrder, orderingOrders, orderingSubmitted, activeQuestions]);
+      }, [currentUser, safeIndex, currentQ, currentOptions, mode, examRunning, examSubmitted, isLabRefOpen, isHandbookOpen, isMatrixOpen, isTimerModalOpen, isTimeoutModalOpen, isProfileOpen, isSyncOpen, isExamConfirmOpen, timerConfig, questionOptionsOrder, questionStatementsOrder, questionMatchingRightOrder, orderingOrders, orderingSubmitted, activeQuestions]);
 
       const matchedHandbookItems = useMemo(() => {
         if (!currentQ) return [];
