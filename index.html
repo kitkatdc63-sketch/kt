@@ -707,6 +707,22 @@
             tx.onerror = () => resolve(false);
           });
         } catch (e) {}
+      },
+      async clear() {
+        try {
+          localStorage.removeItem(SK.notes);
+          const db = await this.init();
+          if (!db) return true;
+          return new Promise((resolve) => {
+            const tx = db.transaction(this.storeName, 'readwrite');
+            const store = tx.objectStore(this.storeName);
+            store.clear();
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          });
+        } catch (e) {
+          return false;
+        }
       }
     };
 
@@ -742,7 +758,9 @@
       },
       setSyncKey(key) {
         if (key && key.trim()) {
-          localStorage.setItem(SK.syncKey, key.trim().toUpperCase());
+          const trimmed = key.trim();
+          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed);
+          localStorage.setItem(SK.syncKey, isUuid ? trimmed.toLowerCase() : trimmed.toUpperCase());
         }
       },
       async push(syncData, syncKey) {
@@ -755,7 +773,9 @@
             leitnerBoxes: syncData?.leitnerBoxes || null,
             gamification: syncData?.gamification || null,
             flagged: syncData?.flagged || null,
-            userAnswers: syncData?.userAnswers || null
+            userAnswers: syncData?.userAnswers || null,
+            currentIndex: syncData?.currentIndex !== undefined ? syncData.currentIndex : null,
+            studentInfo: syncData?.studentInfo || null
           };
           if (!sb) {
             console.warn('Supabase client not loaded, checking window.supabase');
@@ -2144,20 +2164,9 @@
     function App() {
       const urlParams = new URLSearchParams(window.location.search);
 
-      // Student Authentication & Identity State
-      const [currentUser, setCurrentUser] = useState(() => {
-        try {
-          const saved = localStorage.getItem('eduquiz_student_session');
-          if (saved) return JSON.parse(saved);
-        } catch (e) {}
-        return null;
-      });
-      const [authChecking, setAuthChecking] = useState(() => {
-        try {
-          if (localStorage.getItem('eduquiz_student_session')) return false;
-        } catch (e) {}
-        return true;
-      });
+      // Student Authentication & Identity State (Strictly verified via Supabase Auth session — no localStorage bypass)
+      const [currentUser, setCurrentUser] = useState(null);
+      const [authChecking, setAuthChecking] = useState(true);
       const [isStudentPopoverOpen, setIsStudentPopoverOpen] = useState(false);
       const studentPopoverRef = useRef(null);
       const initialQ = parseInt(urlParams.get('q'), 10);
@@ -2440,38 +2449,47 @@
 
       // --- PRACTICE PERSISTENCE EFFECTS ---
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.flagged, JSON.stringify(flagged)); } catch (e) {}
-      }, [flagged]);
+      }, [flagged, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.practiceAnswers, JSON.stringify(userAnswers)); } catch (e) {}
-      }, [userAnswers]);
+      }, [userAnswers, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.blankInputs, JSON.stringify(blankInputs)); } catch (e) {}
-      }, [blankInputs]);
+      }, [blankInputs, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.tfSelections, JSON.stringify(tfSelections)); } catch (e) {}
-      }, [tfSelections]);
+      }, [tfSelections, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.tfSubmitted, JSON.stringify(tfSubmitted)); } catch (e) {}
-      }, [tfSubmitted]);
+      }, [tfSubmitted, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.matchingPairs, JSON.stringify(currentPairs)); } catch (e) {}
-      }, [currentPairs]);
+      }, [currentPairs, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.orderingOrders, JSON.stringify(orderingOrders)); } catch (e) {}
-      }, [orderingOrders]);
+      }, [orderingOrders, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         try { localStorage.setItem(SK.orderingSubmitted, JSON.stringify(orderingSubmitted)); } catch (e) {}
-      }, [orderingSubmitted]);
+      }, [orderingSubmitted, currentUser]);
 
       useEffect(() => {
+        if (!currentUser) return;
         if (mode === 'practice' && practiceQuestions[practiceIndex]) {
           const pq = practiceQuestions[practiceIndex];
           try {
@@ -2487,7 +2505,7 @@
             }
           } catch (e) {}
         }
-      }, [practiceIndex, practiceQuestions, mode]);
+      }, [practiceIndex, practiceQuestions, mode, currentUser]);
 
       // --- PRACTICE TIMER ---
       const prevPracticeQIdRef = useRef(currentQ?.id);
@@ -2577,10 +2595,13 @@
             setCurrentUser(session.user);
             setSyncKey(session.user.id);
             EduCloudSync.setSyncKey(session.user.id);
+          } else {
+            setCurrentUser(null);
           }
           setAuthChecking(false);
         }).catch(() => {
           clearTimeout(safetyTimer);
+          setCurrentUser(null);
           setAuthChecking(false);
         });
 
@@ -2647,7 +2668,7 @@
           }
           setSyncStatus('synced');
         }).catch(() => setSyncStatus('synced'));
-      }, [currentUser]);
+      }, [currentUser?.id]);
 
       const handleLogout = async () => {
         if (window.confirm('Bạn có chắc chắn muốn đăng xuất? Tiến độ học tập sẽ được lưu vào đám mây và dọn sạch bộ nhớ tạm trên máy tính.')) {
@@ -2674,16 +2695,30 @@
             console.warn('Sign out push error:', e);
           }
 
+          await EduNotesDB.clear();
+
           Object.values(SK).forEach(k => {
             if (k !== SK.darkMode) {
               try { localStorage.removeItem(k); } catch (e) {}
             }
           });
+          try {
+            localStorage.removeItem('eduquiz_student_session');
+            localStorage.removeItem('eduquiz_dls_student_session');
+          } catch (e) {}
 
           setCurrentUser(null);
           setIsStudentPopoverOpen(false);
           setUserAnswers({});
           setFlagged({});
+          setBlankInputs({});
+          setTfSelections({});
+          setTfSubmitted({});
+          setCurrentPairs({});
+          setOrderingOrders({});
+          setOrderingSubmitted({});
+          setLeitnerBoxes({ box1: [], box2: [], box3: [] });
+          setPracticeIndex(0);
           setGamification({ exp: 0, bestStreak: 0, totalAnswered: 0, totalCorrect: 0 });
           setNotes({});
           SoundFX.tick();
