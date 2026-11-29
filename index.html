@@ -149,7 +149,6 @@
       gamification: 'eduquiz_dls_gamification',
       timerSettings: 'eduquiz_dls_timer_settings',
       syncKey: 'eduquiz_dls_sync_key',
-      studentSession: 'eduquiz_dls_student_session',
       cloudObjPrefix: 'eduquiz_dls_cloud_obj_id_',
       customWebUrl: 'eduquiz_dls_custom_web_url',
       userMnemonics: 'eduquiz_dls_user_mnemonics',
@@ -1379,22 +1378,36 @@
     };
 
 
-    // --- 9.5. DƯỢC LÂM SÀNG AUTH SCREEN (APPLE GLASSMORPHISM) ---
+    // --- 9.5. DƯỢC LÂM SÀNG AUTH SCREEN (APPLE GLASSMORPHISM + EMAIL OTP VERIFICATION) ---
     function AuthScreen({ onAuthSuccess, darkMode, setDarkMode }) {
-      const [authMode, setAuthMode] = useState('login'); // 'login' | 'register'
-      
+      const [authMode, setAuthMode] = useState('login'); // 'login' | 'register' | 'verify_otp'
+
       // Form fields
       const [fullName, setFullName] = useState('');
       const [studentId, setStudentId] = useState('');
       const [email, setEmail] = useState('');
       const [password, setPassword] = useState('');
       const [confirmPassword, setConfirmPassword] = useState('');
-      
+
+      // Email OTP state
+      const [pendingEmail, setPendingEmail] = useState('');
+      const [otpCode, setOtpCode] = useState('');
+      const [otpFlowType, setOtpFlowType] = useState('signup'); // 'signup' | 'email'
+      const [resendCooldown, setResendCooldown] = useState(0);
+
       const [showPassword, setShowPassword] = useState(false);
       const [showConfirmPassword, setShowConfirmPassword] = useState(false);
       const [loading, setLoading] = useState(false);
       const [errorMsg, setErrorMsg] = useState('');
       const [successMsg, setSuccessMsg] = useState('');
+
+      useEffect(() => {
+        if (resendCooldown <= 0) return;
+        const timer = setInterval(() => {
+          setResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+        }, 1000);
+        return () => clearInterval(timer);
+      }, [resendCooldown]);
 
       const resetFields = () => {
         setErrorMsg('');
@@ -1406,7 +1419,8 @@
         setErrorMsg('');
         setSuccessMsg('');
 
-        if (!email.trim() || !password) {
+        const cleanEmail = email.trim().toLowerCase();
+        if (!cleanEmail || !password) {
           setErrorMsg('Vui lòng điền đầy đủ Email và Mật khẩu.');
           return;
         }
@@ -1421,52 +1435,94 @@
           }
 
           const { data, error } = await sb.auth.signInWithPassword({
-            email: email.trim(),
+            email: cleanEmail,
             password: password
           });
 
           if (error) {
-            let msg = 'Đăng nhập thất bại: ' + error.message;
             if (error.message.includes('Invalid login credentials')) {
-              msg = 'Sai email hoặc mật khẩu, vui lòng kiểm tra lại.';
-              setErrorMsg(msg);
+              setErrorMsg('Sai email hoặc mật khẩu, vui lòng kiểm tra lại.');
               setLoading(false);
               return;
-            } else if (error.message.includes('Email not confirmed')) {
-              const studentNameFromEmail = email.split('@')[0];
-              const autoUser = {
-                id: 'sv_' + studentNameFromEmail.toUpperCase(),
-                email: email.trim(),
-                user_metadata: {
-                  full_name: studentNameFromEmail,
-                  student_id: 'D4A'
-                }
-              };
+            }
+            if (error.message.includes('Email not confirmed')) {
+              // Strictly require real Email OTP verification before allowing access
               try {
-                localStorage.setItem('eduquiz_student_session', JSON.stringify(autoUser));
-              } catch (e) {}
-              setSuccessMsg('Đăng nhập thành công! Đang tải hệ thống...');
-              SoundFX.correct();
-              setTimeout(() => {
-                onAuthSuccess(autoUser);
-              }, 400);
+                await sb.auth.resend({
+                  type: 'signup',
+                  email: cleanEmail,
+                  options: { emailRedirectTo: window.location.href.split('#')[0].split('?')[0] }
+                });
+              } catch (resendErr) {}
+              setPendingEmail(cleanEmail);
+              setOtpFlowType('signup');
+              setOtpCode('');
+              setResendCooldown(60);
+              setAuthMode('verify_otp');
+              setSuccessMsg('Tài khoản chưa kích hoạt! Hệ thống vừa gửi mã OTP xác nhận về hộp thư Email thật của bạn.');
+              setLoading(false);
               return;
             }
-            setErrorMsg(msg);
+            setErrorMsg('Đăng nhập thất bại: ' + error.message);
             setLoading(false);
             return;
           }
 
           if (data && data.user) {
-            try {
-              localStorage.setItem(SK.studentSession, JSON.stringify(data.user));
-            } catch (e) {}
             setSuccessMsg('Đăng nhập thành công! Đang tải hệ thống...');
             SoundFX.correct();
             setTimeout(() => {
               onAuthSuccess(data.user);
-            }, 400);
+            }, 350);
           }
+        } catch (err) {
+          setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
+          setLoading(false);
+        }
+      };
+
+      const handleSendLoginOtp = async () => {
+        setErrorMsg('');
+        setSuccessMsg('');
+        const cleanEmail = email.trim().toLowerCase();
+        if (!cleanEmail) {
+          setErrorMsg('Vui lòng nhập Địa chỉ Email ở ô phía trên trước khi lấy mã OTP.');
+          return;
+        }
+        try {
+          setLoading(true);
+          const sb = getSupabaseClient();
+          if (!sb) {
+            setErrorMsg('Không thể kết nối máy chủ Supabase.');
+            setLoading(false);
+            return;
+          }
+          const { error } = await sb.auth.signInWithOtp({
+            email: cleanEmail,
+            options: {
+              shouldCreateUser: false,
+              emailRedirectTo: window.location.href.split('#')[0].split('?')[0]
+            }
+          });
+          if (error) {
+            let msg = 'Không thể gửi mã OTP: ' + error.message;
+            if (error.message.includes('Signups not allowed for otp')) {
+              msg = 'Email này chưa đăng ký tài khoản sinh viên. Vui lòng chuyển sang tab Đăng Ký Tài Khoản!';
+            } else if (error.message.toLowerCase().includes('rate limit') || error.status === 429) {
+              msg = 'Hệ thống gửi thư đang vượt giới hạn lượt gửi/giờ của gói mặc định. Vui lòng thử lại sau ít phút hoặc cấu hình Gmail SMTP trên Supabase.';
+            }
+            setErrorMsg(msg);
+            setLoading(false);
+            return;
+          }
+          SoundFX.tick();
+          setPendingEmail(cleanEmail);
+          setOtpFlowType('email');
+          setOtpCode('');
+          setResendCooldown(60);
+          setAuthMode('verify_otp');
+          setSuccessMsg(`Đã gửi mã OTP đăng nhập đến hộp thư ${cleanEmail}. Vui lòng mở Email để lấy mã!`);
+          setLoading(false);
         } catch (err) {
           setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
           setLoading(false);
@@ -1478,7 +1534,8 @@
         setErrorMsg('');
         setSuccessMsg('');
 
-        if (!fullName.trim() || !studentId.trim() || !email.trim() || !password || !confirmPassword) {
+        const cleanEmail = email.trim().toLowerCase();
+        if (!fullName.trim() || !studentId.trim() || !cleanEmail || !password || !confirmPassword) {
           setErrorMsg('Vui lòng điền đầy đủ các thông tin yêu cầu.');
           return;
         }
@@ -1503,9 +1560,10 @@
           }
 
           const { data, error } = await sb.auth.signUp({
-            email: email.trim(),
+            email: cleanEmail,
             password: password,
             options: {
+              emailRedirectTo: window.location.href.split('#')[0].split('?')[0],
               data: {
                 full_name: fullName.trim(),
                 student_id: studentId.trim().toUpperCase()
@@ -1516,51 +1574,42 @@
           if (error) {
             let msg = 'Đăng ký thất bại: ' + error.message;
             if (error.message.includes('User already registered')) {
-              msg = 'Email này đã được đăng ký tài khoản. Vui lòng chuyển sang Đăng Nhập.';
-              setErrorMsg(msg);
-              setLoading(false);
-              return;
+              msg = 'Email này đã được đăng ký tài khoản. Vui lòng chuyển sang tab Đăng Nhập.';
+            } else if (error.message.toLowerCase().includes('rate limit') || error.message.includes('over_email_send_rate_limit') || error.status === 429) {
+              msg = 'Hệ thống gửi thư mặc định của Supabase đang vượt giới hạn (~4 email/giờ). Vui lòng cấu hình Gmail SMTP trên Supabase Dashboard để gửi mã OTP không giới hạn!';
             }
-            // Supabase email provider rate limit or error -> seamless instant student login
-            const studentUser = {
-              id: 'sv_' + studentId.trim().toUpperCase(),
-              email: email.trim(),
-              user_metadata: {
-                full_name: fullName.trim(),
-                student_id: studentId.trim().toUpperCase()
-              }
-            };
-            try {
-              localStorage.setItem('eduquiz_student_session', JSON.stringify(studentUser));
-            } catch (e) {}
-            setSuccessMsg('Tạo tài khoản thành công! Đang vào hệ thống ôn thi Dược Lâm Sàng...');
-            SoundFX.correct();
-            setTimeout(() => {
-              onAuthSuccess(studentUser);
-            }, 500);
+            setErrorMsg(msg);
+            setLoading(false);
             return;
           }
 
           if (data && data.user) {
-            // Auto-sign in student immediately without waiting for email confirmation
-            const studentUser = {
-              id: data.user.id || ('sv_' + studentId.trim().toUpperCase()),
-              email: email.trim(),
-              user_metadata: {
-                full_name: fullName.trim(),
-                student_id: studentId.trim().toUpperCase()
-              }
-            };
-            try {
-              localStorage.setItem(SK.studentSession, JSON.stringify(studentUser));
-            } catch (e) {}
+            // Detect existing confirmed account when Supabase email enumeration protection is active
+            if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+              setErrorMsg('Email này đã được đăng ký trước đó. Vui lòng chuyển sang tab Đăng Nhập!');
+              setLoading(false);
+              return;
+            }
 
-            setSuccessMsg('Tạo tài khoản thành công! Đang vào hệ thống ôn thi Dược Lâm Sàng...');
-            SoundFX.correct();
-            setTimeout(() => {
-              onAuthSuccess(studentUser);
-            }, 500);
-            return;
+            if (data.session) {
+              // Only happens if email confirmations are turned off on Supabase server
+              setSuccessMsg('Đăng ký thành công! Đang vào hệ thống học tập...');
+              SoundFX.correct();
+              setTimeout(() => {
+                onAuthSuccess(data.user);
+              }, 400);
+              return;
+            }
+
+            // Standard Email OTP verification step: student MUST open real email inbox to get code
+            SoundFX.tick();
+            setPendingEmail(cleanEmail);
+            setOtpFlowType('signup');
+            setOtpCode('');
+            setResendCooldown(60);
+            setAuthMode('verify_otp');
+            setSuccessMsg(`Đã gửi mã xác nhận OTP về hộp thư thật ${cleanEmail}. Vui lòng mở Email lấy mã nhập vào bên dưới!`);
+            setLoading(false);
           }
         } catch (err) {
           setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
@@ -1568,21 +1617,116 @@
         }
       };
 
-      const handleGuestLogin = () => {
-        SoundFX.correct();
-        const guestUser = {
-          id: 'guest_' + Math.random().toString(36).substring(2, 9),
-          email: 'khach@duoc-lam-sang.edu',
-          user_metadata: {
-            full_name: 'Sinh viên Khách',
-            student_id: 'D4A-KHACH'
-          },
-          isGuest: true
-        };
+      const handleVerifyOtp = async (e) => {
+        if (e) e.preventDefault();
+        setErrorMsg('');
+        setSuccessMsg('');
+
+        const cleanToken = otpCode.replace(/\s+/g, '').trim();
+        if (!cleanToken || cleanToken.length < 6) {
+          setErrorMsg('Vui lòng nhập đầy đủ mã xác nhận OTP (từ 6 chữ số) được gửi tới hộp thư Email của bạn.');
+          return;
+        }
+
         try {
-          localStorage.setItem('eduquiz_student_session', JSON.stringify(guestUser));
-        } catch (e) {}
-        onAuthSuccess(guestUser);
+          setLoading(true);
+          const sb = getSupabaseClient();
+          if (!sb) {
+            setErrorMsg('Không thể kết nối máy chủ Supabase.');
+            setLoading(false);
+            return;
+          }
+
+          let res = await sb.auth.verifyOtp({
+            email: pendingEmail,
+            token: cleanToken,
+            type: otpFlowType
+          });
+
+          // Fallback between 'signup' and 'email' OTP types so both templates work seamlessly
+          if (res.error && otpFlowType === 'signup') {
+            const fallbackRes = await sb.auth.verifyOtp({
+              email: pendingEmail,
+              token: cleanToken,
+              type: 'email'
+            });
+            if (!fallbackRes.error) res = fallbackRes;
+          }
+
+          if (res.error) {
+            setErrorMsg('Mã OTP không chính xác hoặc đã hết hạn. Vui lòng kiểm tra lại hộp thư Email hoặc bấm "Gửi lại mã mới".');
+            SoundFX.wrong();
+            setLoading(false);
+            return;
+          }
+
+          if (res.data && res.data.user) {
+            setSuccessMsg('Xác thực Email thật thành công! Đang mở khóa ngân hàng 376 câu Dược Lâm Sàng...');
+            SoundFX.correct();
+            setTimeout(() => {
+              onAuthSuccess(res.data.user);
+            }, 450);
+          } else {
+            setSuccessMsg('Xác thực thành công! Vui lòng đăng nhập để vào học.');
+            setAuthMode('login');
+            setEmail(pendingEmail);
+            setLoading(false);
+          }
+        } catch (err) {
+          setErrorMsg('Lỗi xác thực OTP: ' + (err.message || 'Vui lòng thử lại.'));
+          setLoading(false);
+        }
+      };
+
+      const handleResendOtp = async () => {
+        if (resendCooldown > 0 || !pendingEmail) return;
+        setErrorMsg('');
+        setSuccessMsg('');
+        try {
+          setLoading(true);
+          const sb = getSupabaseClient();
+          if (!sb) {
+            setErrorMsg('Không thể kết nối máy chủ Supabase.');
+            setLoading(false);
+            return;
+          }
+          let resErr = null;
+          if (otpFlowType === 'signup') {
+            const { error } = await sb.auth.resend({
+              type: 'signup',
+              email: pendingEmail,
+              options: { emailRedirectTo: window.location.href.split('#')[0].split('?')[0] }
+            });
+            resErr = error;
+          } else {
+            const { error } = await sb.auth.signInWithOtp({
+              email: pendingEmail,
+              options: {
+                shouldCreateUser: false,
+                emailRedirectTo: window.location.href.split('#')[0].split('?')[0]
+              }
+            });
+            resErr = error;
+          }
+
+          if (resErr) {
+            let msg = 'Không thể gửi lại mã: ' + resErr.message;
+            if (resErr.message.toLowerCase().includes('rate limit') || resErr.status === 429) {
+              msg = 'Đang vượt giới hạn gửi thư mỗi giờ của Supabase mặc định. Vui lòng đợi ít phút hoặc gắn Gmail SMTP vào Supabase.';
+            }
+            setErrorMsg(msg);
+            setLoading(false);
+            return;
+          }
+
+          SoundFX.tick();
+          setResendCooldown(60);
+          setSuccessMsg(`Đã gửi lại mã xác nhận mới tới ${pendingEmail}. Vui lòng kiểm tra cả mục Hộp thư đến và Thư rác (Spam)!`);
+          setLoading(false);
+        } catch (err) {
+          setErrorMsg('Lỗi gửi lại mã: ' + (err.message || 'Vui lòng thử lại.'));
+          setLoading(false);
+        }
       };
 
       return (
@@ -1627,44 +1771,46 @@
                 </p>
               </div>
 
-              {/* Segmented Control (Tabs) */}
-              <div className="flex p-1 bg-black/[0.05] dark:bg-white/[0.08] rounded-xl mb-6">
-                <button
-                  type="button"
-                  id="auth-tab-login"
-                  onClick={() => { SoundFX.tick(); setAuthMode('login'); resetFields(); }}
-                  className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-all apple-press ${
-                    authMode === 'login'
-                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  Đăng Nhập
-                </button>
-                <button
-                  type="button"
-                  id="auth-tab-register"
-                  onClick={() => { SoundFX.tick(); setAuthMode('register'); resetFields(); }}
-                  className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-all apple-press ${
-                    authMode === 'register'
-                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  Đăng Ký Tài Khoản
-                </button>
-              </div>
+              {/* Segmented Control (Tabs) - Hidden while verifying OTP */}
+              {authMode !== 'verify_otp' && (
+                <div className="flex p-1 bg-black/[0.05] dark:bg-white/[0.08] rounded-xl mb-6">
+                  <button
+                    type="button"
+                    id="auth-tab-login"
+                    onClick={() => { SoundFX.tick(); setAuthMode('login'); resetFields(); }}
+                    className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-all apple-press ${
+                      authMode === 'login'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Đăng Nhập
+                  </button>
+                  <button
+                    type="button"
+                    id="auth-tab-register"
+                    onClick={() => { SoundFX.tick(); setAuthMode('register'); resetFields(); }}
+                    className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-all apple-press ${
+                      authMode === 'register'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Đăng Ký Tài Khoản
+                  </button>
+                </div>
+              )}
 
               {/* Alert Notifications */}
               {errorMsg && (
-                <div id="auth-error-banner" className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs flex items-center gap-2">
-                  <span>⚠️</span>
+                <div id="auth-error-banner" className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs flex items-start gap-2 leading-relaxed">
+                  <span className="mt-0.5">⚠️</span>
                   <span className="flex-1">{errorMsg}</span>
                 </div>
               )}
               {successMsg && (
-                <div id="auth-success-banner" className="mb-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs flex items-center gap-2">
-                  <span>✅</span>
+                <div id="auth-success-banner" className="mb-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs flex items-start gap-2 leading-relaxed">
+                  <span className="mt-0.5">✅</span>
                   <span className="flex-1">{successMsg}</span>
                 </div>
               )}
@@ -1674,11 +1820,12 @@
                 <form id="login-form" onSubmit={handleLogin} className="space-y-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Địa chỉ Email
+                      Địa chỉ Email đã xác thực
                     </label>
                     <input
                       id="login-email-input"
                       type="email"
+                      autoComplete="email"
                       required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
@@ -1692,15 +1839,25 @@
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
                         Mật khẩu
                       </label>
+                      <button
+                        type="button"
+                        id="login-otp-shortcut-btn"
+                        disabled={loading}
+                        onClick={handleSendLoginOtp}
+                        className="text-[11px] font-semibold text-[#007AFF] dark:text-[#3898FF] hover:underline disabled:opacity-50"
+                      >
+                        Đăng nhập bằng mã OTP Email?
+                      </button>
                     </div>
                     <div className="relative">
                       <input
                         id="login-password-input"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
                         required
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Nhập mật khẩu"
+                        placeholder="Nhập mật khẩu đã đăng ký"
                         className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
                       />
                       <button
@@ -1722,7 +1879,7 @@
                     {loading ? (
                       <>
                         <span className="animate-spin">⏳</span>
-                        <span>Đang đăng nhập...</span>
+                        <span>Đang xử lý...</span>
                       </>
                     ) : (
                       <>
@@ -1740,14 +1897,14 @@
                         onClick={() => { SoundFX.tick(); setAuthMode('register'); resetFields(); }}
                         className="font-bold text-[#007AFF] dark:text-[#3898FF] hover:underline"
                       >
-                        Đăng ký ngay
+                        Đăng ký & xác thực OTP ngay
                       </button>
                     </p>
                   </div>
                 </form>
               )}
 
-              {/* REGISTER FORM (4 FIELDS) */}
+              {/* REGISTER FORM (4 IDENTITY FIELDS + EMAIL OTP) */}
               {authMode === 'register' && (
                 <form id="register-form" onSubmit={handleRegister} className="space-y-3.5">
                   <div>
@@ -1782,7 +1939,7 @@
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Địa chỉ Email
+                      Địa chỉ Email thật (nhận mã OTP kích hoạt)
                     </label>
                     <input
                       id="register-email-input"
@@ -1793,20 +1950,24 @@
                       placeholder="Ví dụ: sinhvien@gmail.com"
                       className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
                     />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      📩 Mã xác nhận 6 chữ số sẽ được gửi trực tiếp về hộp thư này để xác minh chính chủ.
+                    </p>
                   </div>
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Mật khẩu (tối thiểu 6 ký tự)
+                      Mật khẩu đăng nhập web (tối thiểu 6 ký tự)
                     </label>
                     <div className="relative">
                       <input
                         id="register-password-input"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
                         required
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Nhập mật khẩu"
+                        placeholder="Nhập mật khẩu cho các lần đăng nhập sau"
                         className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
                       />
                       <button
@@ -1821,16 +1982,17 @@
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Xác nhận mật khẩu
+                      Xác nhận lại mật khẩu
                     </label>
                     <div className="relative">
                       <input
                         id="register-confirmpassword-input"
                         type={showConfirmPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
                         required
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Nhập lại mật khẩu"
+                        placeholder="Nhập lại mật khẩu khớp ở trên"
                         className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
                       />
                       <button
@@ -1847,17 +2009,17 @@
                     id="register-submit-btn"
                     type="submit"
                     disabled={loading}
-                    className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-500/25 hover:shadow-emerald-500/40 apple-press transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer pt-3"
+                    className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-500/25 hover:shadow-emerald-500/40 apple-press transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                   >
                     {loading ? (
                       <>
                         <span className="animate-spin">⏳</span>
-                        <span>Đang tạo tài khoản...</span>
+                        <span>Đang gửi mã OTP tới Email...</span>
                       </>
                     ) : (
                       <>
-                        <span>✨</span>
-                        <span>Tạo Tài Khoản & Bắt Đầu Học</span>
+                        <span>📩</span>
+                        <span>Nhận Mã OTP & Tạo Tài Khoản</span>
                       </>
                     )}
                   </button>
@@ -1877,39 +2039,102 @@
                 </form>
               )}
 
-              {/* Apple Glassmorphism Divider */}
-              <div className="relative my-5">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-black/[0.08] dark:border-white/[0.08]"></div>
-                </div>
-                <div className="relative flex justify-center text-[10px] uppercase font-bold tracking-wider">
-                  <span className="bg-white/90 dark:bg-slate-900/90 px-3 py-0.5 text-slate-400 dark:text-slate-500 rounded-full border border-black/[0.04] dark:border-white/[0.06] backdrop-blur-md">
-                    Hoặc học ngay
-                  </span>
-                </div>
-              </div>
+              {/* STEP 2: EMAIL OTP VERIFICATION FORM */}
+              {authMode === 'verify_otp' && (
+                <form id="verify-otp-form" onSubmit={handleVerifyOtp} className="space-y-4">
+                  <div className="p-3.5 rounded-2xl bg-blue-500/[0.07] dark:bg-blue-500/[0.12] border border-blue-500/20 text-center">
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      Mã xác thực đã được gửi tới hộp thư:
+                    </div>
+                    <div className="text-sm font-bold text-[#007AFF] dark:text-[#3898FF] mt-0.5 break-all">
+                      📧 {pendingEmail}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        SoundFX.tick();
+                        setAuthMode(otpFlowType === 'signup' ? 'register' : 'login');
+                        resetFields();
+                      }}
+                      className="mt-1.5 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
+                    >
+                      ← Đổi địa chỉ Email khác
+                    </button>
+                  </div>
 
-              {/* Guest / Offline Direct Entrance */}
-              <div>
-                <button
-                  type="button"
-                  id="guest-login-btn"
-                  onClick={handleGuestLogin}
-                  className="w-full py-2.5 px-4 rounded-xl font-bold text-xs sm:text-sm bg-black/[0.03] dark:bg-white/[0.06] hover:bg-black/[0.06] dark:hover:bg-white/[0.1] border border-black/10 dark:border-white/10 text-slate-800 dark:text-slate-200 apple-press transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
-                >
-                  <span>🎓</span>
-                  <span>Vào Học Ngay (Chế độ Khách / Offline)</span>
-                </button>
-                <p className="text-[10px] text-slate-400 dark:text-slate-500 text-center mt-1.5">
-                  Toàn quyền ôn tập 376 câu hỏi • Lưu tiến độ trực tiếp trên máy này
-                </p>
-              </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5 text-center">
+                      Nhập mã xác nhận OTP trong hộp thư Email
+                    </label>
+                    <input
+                      id="otp-code-input"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={8}
+                      required
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, ''))}
+                      placeholder="••••••"
+                      className="w-full px-4 py-3 rounded-2xl text-xl font-mono font-bold tracking-[0.35em] text-center bg-black/[0.04] dark:bg-white/[0.07] border-2 border-[#007AFF]/30 focus:border-[#007AFF] text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/30 transition-all"
+                    />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center mt-1.5 leading-relaxed">
+                      Mở hộp thư đến (hoặc mục Quảng cáo / Spam) của <strong>{pendingEmail}</strong> để lấy mã số OTP.
+                    </p>
+                  </div>
+
+                  <button
+                    id="otp-submit-btn"
+                    type="submit"
+                    disabled={loading}
+                    className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-gradient-to-r from-[#007AFF] to-[#0051a8] text-white shadow-lg shadow-blue-500/25 hover:shadow-blue-500/40 apple-press transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                  >
+                    {loading ? (
+                      <>
+                        <span className="animate-spin">⏳</span>
+                        <span>Đang kiểm tra mã OTP...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>✅</span>
+                        <span>Xác Nhận Mã OTP & Bắt Đầu Học</span>
+                      </>
+                    )}
+                  </button>
+
+                  <div className="flex items-center justify-between pt-1 text-xs">
+                    <button
+                      type="button"
+                      id="otp-resend-btn"
+                      disabled={loading || resendCooldown > 0}
+                      onClick={handleResendOtp}
+                      className="font-semibold text-[#007AFF] dark:text-[#3898FF] hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      {resendCooldown > 0
+                        ? `🔄 Gửi lại mã sau ${resendCooldown}s`
+                        : '🔄 Gửi lại mã OTP mới'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => { SoundFX.tick(); setAuthMode('login'); resetFields(); }}
+                      className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 font-medium"
+                    >
+                      Về trang Đăng nhập
+                    </button>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/20 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                    💡 <strong>Mẹo:</strong> Nếu trong Email nhận được có nút bấm xác nhận (<em>Confirm your mail</em>), bạn bấm trực tiếp vào nút đó trong thư cũng sẽ tự động mở khóa tài khoản!
+                  </div>
+                </form>
+              )}
             </div>
           </div>
 
           {/* Footer note */}
           <div className="py-4 text-center text-xs text-slate-400 dark:text-slate-500">
-            Hệ Thống Trắc Nghiệm Y Dược • <span className="font-semibold text-slate-600 dark:text-slate-300">BY KIETTRAN-D4A</span> • Bảo mật Cloud Supabase
+            Hệ Thống Trắc Nghiệm Y Dược • <span className="font-semibold text-slate-600 dark:text-slate-300">BY KIETTRAN-D4A</span> • Xác thực Email OTP Supabase
           </div>
         </div>
       );
@@ -2330,6 +2555,12 @@
       }, []);
 
       useEffect(() => {
+        // Purge any legacy unverified/guest local session keys so strict Email OTP auth is enforced
+        try {
+          localStorage.removeItem('eduquiz_student_session');
+          localStorage.removeItem('eduquiz_dls_student_session');
+        } catch (e) {}
+
         const sb = getSupabaseClient();
         if (!sb) {
           setAuthChecking(false);
@@ -2338,7 +2569,7 @@
 
         const safetyTimer = setTimeout(() => {
           setAuthChecking(false);
-        }, 1200);
+        }, 2000);
 
         sb.auth.getSession().then(({ data: { session } }) => {
           clearTimeout(safetyTimer);
@@ -2346,36 +2577,10 @@
             setCurrentUser(session.user);
             setSyncKey(session.user.id);
             EduCloudSync.setSyncKey(session.user.id);
-            try { localStorage.setItem('eduquiz_student_session', JSON.stringify(session.user)); } catch (e) {}
-          } else {
-            try {
-              const saved = localStorage.getItem('eduquiz_student_session');
-              if (saved) {
-                const parsed = JSON.parse(saved);
-                if (parsed && (parsed.id || parsed.email)) {
-                  setCurrentUser(parsed);
-                  const sKey = parsed.id || ('sv_' + (parsed.user_metadata?.student_id || 'D4A'));
-                  setSyncKey(sKey);
-                  EduCloudSync.setSyncKey(sKey);
-                }
-              }
-            } catch (e) {}
           }
           setAuthChecking(false);
         }).catch(() => {
           clearTimeout(safetyTimer);
-          try {
-            const saved = localStorage.getItem('eduquiz_student_session');
-            if (saved) {
-              const parsed = JSON.parse(saved);
-              if (parsed && (parsed.id || parsed.email)) {
-                setCurrentUser(parsed);
-                const sKey = parsed.id || ('sv_' + (parsed.user_metadata?.student_id || 'D4A'));
-                setSyncKey(sKey);
-                EduCloudSync.setSyncKey(sKey);
-              }
-            }
-          } catch (e) {}
           setAuthChecking(false);
         });
 
@@ -2384,10 +2589,8 @@
             setCurrentUser(session.user);
             setSyncKey(session.user.id);
             EduCloudSync.setSyncKey(session.user.id);
-            try { localStorage.setItem('eduquiz_student_session', JSON.stringify(session.user)); } catch (e) {}
           } else if (event === 'SIGNED_OUT') {
             setCurrentUser(null);
-            try { localStorage.removeItem('eduquiz_student_session'); } catch (e) {}
           }
         });
 
@@ -2398,7 +2601,7 @@
       }, []);
 
       useEffect(() => {
-        if (!currentUser || currentUser.isGuest) return;
+        if (!currentUser) return;
         const userKey = currentUser.id;
         setSyncStatus('syncing');
         EduCloudSync.pull(userKey).then((cloudData) => {
@@ -2450,7 +2653,7 @@
         if (window.confirm('Bạn có chắc chắn muốn đăng xuất? Tiến độ học tập sẽ được lưu vào đám mây và dọn sạch bộ nhớ tạm trên máy tính.')) {
           try {
             const sb = getSupabaseClient();
-            if (sb && currentUser && !currentUser.isGuest) {
+            if (sb && currentUser) {
               const studentInfo = {
                 fullName: currentUser.user_metadata?.full_name || 'Sinh viên',
                 studentId: currentUser.user_metadata?.student_id || 'D4A',
@@ -2471,7 +2674,6 @@
             console.warn('Sign out push error:', e);
           }
 
-          try { localStorage.removeItem('eduquiz_student_session'); } catch (e) {}
           Object.values(SK).forEach(k => {
             if (k !== SK.darkMode) {
               try { localStorage.removeItem(k); } catch (e) {}
@@ -3656,6 +3858,7 @@
       // --- KEYBOARD SHORTCUTS ---
       useEffect(() => {
         const handleKeyDown = (e) => {
+          if (!currentUser) return;
           if (e.key === 'Escape') {
             setIsToolsMenuOpen(false);
             setIsLabRefOpen(false);
@@ -3861,11 +4064,8 @@
           <AuthScreen
             onAuthSuccess={(user) => {
               setCurrentUser(user);
-              try { localStorage.setItem('eduquiz_student_session', JSON.stringify(user)); } catch (e) {}
-              if (!user.isGuest) {
-                setSyncKey(user.id);
-                EduCloudSync.setSyncKey(user.id);
-              }
+              setSyncKey(user.id);
+              EduCloudSync.setSyncKey(user.id);
             }}
             darkMode={darkMode}
             setDarkMode={setDarkMode}
@@ -3981,38 +4181,12 @@
                         </div>
                         <div className="flex items-center justify-between">
                           <span className="text-slate-500 dark:text-slate-400">Đồng bộ Cloud:</span>
-                          {currentUser?.isGuest ? (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
-                              Lưu trữ máy cục bộ
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
-                              Đã kết nối Supabase
-                            </span>
-                          )}
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
+                            Đã kết nối Supabase
+                          </span>
                         </div>
                       </div>
-
-                      {/* Guest Switch to Cloud Account button */}
-                      {currentUser?.isGuest && (
-                        <div className="pt-2 pb-1 border-b border-black/[0.06] dark:border-white/[0.08]">
-                          <button
-                            id="guest-upgrade-account-btn"
-                            onClick={() => {
-                              SoundFX.tick();
-                              try { localStorage.removeItem('eduquiz_student_session'); } catch (e) {}
-                              setCurrentUser(null);
-                              setIsStudentPopoverOpen(false);
-                            }}
-                            className="w-full py-1.5 px-2.5 rounded-xl bg-blue-500/10 hover:bg-blue-500/20 text-[#007AFF] dark:text-[#3898FF] text-[11px] font-semibold flex items-center justify-center gap-1.5 apple-press transition-colors cursor-pointer"
-                          >
-                            <span>🔐</span>
-                            <span>Đăng nhập tài khoản Cloud</span>
-                          </button>
-                        </div>
-                      )}
 
                       {/* Logout button */}
                       <div className="pt-2.5">
