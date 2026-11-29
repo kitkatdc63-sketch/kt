@@ -67,7 +67,6 @@
     }
     .apple-press {
       transition: transform 0.12s cubic-bezier(0.3, 0, 0, 1), background-color 0.12s ease, border-color 0.12s ease;
-      will-change: transform;
     }
     .apple-press:active {
       transform: scale(0.975);
@@ -4699,7 +4698,7 @@
 
             {/* SQUIRCLE QUESTION CARD */}
             {(mode === 'practice' || (mode === 'exam' && (examRunning || examSubmitted)) || (mode === 'spaced' && spacedSessionRunning)) && currentQ && (
-              <div className="apple-card rounded-[28px] p-5 sm:p-8 relative transition-colors duration-200">
+              <div key={`${mode}-${currentQ.id}`} className="apple-card rounded-[28px] p-5 sm:p-8 relative transition-colors duration-200">
                 {mode === 'practice' && timerConfig.enabled && (
                   <div className="mb-4 p-2.5 rounded-2xl bg-black/[0.03] dark:bg-white/[0.05] border border-black/[0.05] flex items-center gap-3">
                     <span className={timerRemaining <= 5 && !isTimerPaused ? 'animate-bounce text-rose-500' : 'text-amber-500'}>⏱️</span>
@@ -4949,7 +4948,7 @@
 
                       return (
                         <button
-                          key={origIdx}
+                          key={`${mode}-${currentQ.id}-${origIdx}`}
                           data-mcq-option={displayIdx}
                           onClick={() => handleChooseOption(origIdx)}
                           className={`w-full text-left p-4 rounded-2xl border transition-all flex items-center justify-between text-sm sm:text-base apple-press ${style}`}
