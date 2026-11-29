@@ -1964,7 +1964,7 @@
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Địa chỉ Email thật (nhận mã OTP kích hoạt)
+                      Địa chỉ Email thật (nhận link xác nhận kích hoạt)
                     </label>
                     <input
                       id="register-email-input"
@@ -1976,7 +1976,7 @@
                       className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
                     />
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                      📩 Mã xác nhận 6 chữ số sẽ được gửi trực tiếp về hộp thư này để xác minh chính chủ.
+                      📩 Hệ thống sẽ gửi đường link xác nhận về hộp thư này. Chỉ cần bấm vào link trong thư là hoàn tất!
                     </p>
                   </div>
 
@@ -2039,12 +2039,12 @@
                     {loading ? (
                       <>
                         <span className="animate-spin">⏳</span>
-                        <span>Đang gửi mã OTP tới Email...</span>
+                        <span>Đang gửi thư xác nhận...</span>
                       </>
                     ) : (
                       <>
-                        <span>📩</span>
-                        <span>Nhận Mã OTP & Tạo Tài Khoản</span>
+                        <span>✨</span>
+                        <span>Tạo Tài Khoản & Gửi Thư Xác Nhận</span>
                       </>
                     )}
                   </button>
@@ -2064,67 +2064,38 @@
                 </form>
               )}
 
-              {/* STEP 2: EMAIL OTP VERIFICATION FORM */}
+              {/* STEP 2: EMAIL LINK CONFIRMATION SCREEN */}
               {authMode === 'verify_otp' && (
-                <form id="verify-otp-form" onSubmit={handleVerifyOtp} className="space-y-4">
-                  <div className="p-3.5 rounded-2xl bg-blue-500/[0.07] dark:bg-blue-500/[0.12] border border-blue-500/20 text-center">
+                <div id="verify-otp-form" className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-blue-500/[0.07] dark:bg-blue-500/[0.12] border border-blue-500/20 text-center space-y-2">
+                    <div className="text-3xl">📩</div>
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">
+                      Mở hộp thư Email & bấm link xác nhận!
+                    </div>
                     <div className="text-xs text-slate-600 dark:text-slate-300">
-                      Mã xác thực đã được gửi tới hộp thư:
+                      Thư xác nhận đã được gửi tới:
                     </div>
-                    <div className="text-sm font-bold text-[#007AFF] dark:text-[#3898FF] mt-0.5 break-all">
-                      📧 {pendingEmail}
+                    <div className="text-sm font-bold text-[#007AFF] dark:text-[#3898FF] break-all">
+                      {pendingEmail}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        SoundFX.tick();
-                        setAuthMode(otpFlowType === 'signup' ? 'register' : 'login');
-                        resetFields();
-                      }}
-                      className="mt-1.5 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
-                    >
-                      ← Đổi địa chỉ Email khác
-                    </button>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5 text-center">
-                      Nhập mã xác nhận OTP trong hộp thư Email
-                    </label>
-                    <input
-                      id="otp-code-input"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      maxLength={8}
-                      required
-                      value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, ''))}
-                      placeholder="••••••"
-                      className="w-full px-4 py-3 rounded-2xl text-xl font-mono font-bold tracking-[0.35em] text-center bg-black/[0.04] dark:bg-white/[0.07] border-2 border-[#007AFF]/30 focus:border-[#007AFF] text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF]/30 transition-all"
-                    />
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center mt-1.5 leading-relaxed">
-                      Mở hộp thư đến (hoặc mục Quảng cáo / Spam) của <strong>{pendingEmail}</strong> để lấy mã số OTP.
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed pt-1">
+                      1. Mở Gmail (kiểm tra cả mục <strong>Thư rác / Spam</strong> nếu chưa thấy).<br />
+                      2. Bấm vào nút <strong>Confirm your mail</strong> trong thư — web sẽ tự động mở khóa vào học 376 câu ngay!
                     </p>
                   </div>
 
                   <button
-                    id="otp-submit-btn"
-                    type="submit"
-                    disabled={loading}
-                    className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-gradient-to-r from-[#007AFF] to-[#0051a8] text-white shadow-lg shadow-blue-500/25 hover:shadow-blue-500/40 apple-press transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                    type="button"
+                    onClick={() => {
+                      SoundFX.tick();
+                      setEmail(pendingEmail);
+                      setAuthMode('login');
+                      resetFields();
+                    }}
+                    className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-gradient-to-r from-[#007AFF] to-[#0051a8] text-white shadow-lg shadow-blue-500/25 hover:shadow-blue-500/40 apple-press transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    {loading ? (
-                      <>
-                        <span className="animate-spin">⏳</span>
-                        <span>Đang kiểm tra mã OTP...</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>✅</span>
-                        <span>Xác Nhận Mã OTP & Bắt Đầu Học</span>
-                      </>
-                    )}
+                    <span>✅</span>
+                    <span>Đã Bấm Xác Nhận Trong Email? Đăng Nhập Ngay</span>
                   </button>
 
                   <div className="flex items-center justify-between pt-1 text-xs">
@@ -2136,23 +2107,23 @@
                       className="font-semibold text-[#007AFF] dark:text-[#3898FF] hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
                     >
                       {resendCooldown > 0
-                        ? `🔄 Gửi lại mã sau ${resendCooldown}s`
-                        : '🔄 Gửi lại mã OTP mới'}
+                        ? `🔄 Gửi lại thư sau ${resendCooldown}s`
+                        : '🔄 Gửi lại thư xác nhận'}
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => { SoundFX.tick(); setAuthMode('login'); resetFields(); }}
+                      onClick={() => {
+                        SoundFX.tick();
+                        setAuthMode(otpFlowType === 'signup' ? 'register' : 'login');
+                        resetFields();
+                      }}
                       className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 font-medium"
                     >
-                      Về trang Đăng nhập
+                      ← Đổi Email khác
                     </button>
                   </div>
-
-                  <div className="p-2.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/20 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
-                    💡 <strong>Mẹo:</strong> Nếu trong Email nhận được có nút bấm xác nhận (<em>Confirm your mail</em>), bạn bấm trực tiếp vào nút đó trong thư cũng sẽ tự động mở khóa tài khoản!
-                  </div>
-                </form>
+                </div>
               )}
             </div>
           </div>
