@@ -1373,9 +1373,461 @@
       );
     };
 
+
+    // --- 9.5. DƯỢC LÂM SÀNG AUTH SCREEN (APPLE GLASSMORPHISM) ---
+    function AuthScreen({ onAuthSuccess, darkMode, setDarkMode }) {
+      const [authMode, setAuthMode] = useState('login'); // 'login' | 'register'
+      
+      // Form fields
+      const [fullName, setFullName] = useState('');
+      const [studentId, setStudentId] = useState('');
+      const [email, setEmail] = useState('');
+      const [password, setPassword] = useState('');
+      const [confirmPassword, setConfirmPassword] = useState('');
+      
+      const [showPassword, setShowPassword] = useState(false);
+      const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+      const [loading, setLoading] = useState(false);
+      const [errorMsg, setErrorMsg] = useState('');
+      const [successMsg, setSuccessMsg] = useState('');
+
+      const resetFields = () => {
+        setErrorMsg('');
+        setSuccessMsg('');
+      };
+
+      const handleLogin = async (e) => {
+        if (e) e.preventDefault();
+        setErrorMsg('');
+        setSuccessMsg('');
+
+        if (!email.trim() || !password) {
+          setErrorMsg('Vui lòng điền đầy đủ Email và Mật khẩu.');
+          return;
+        }
+
+        try {
+          setLoading(true);
+          const sb = getSupabaseClient();
+          if (!sb) {
+            setErrorMsg('Không thể kết nối máy chủ Supabase. Vui lòng kiểm tra lại mạng.');
+            setLoading(false);
+            return;
+          }
+
+          const { data, error } = await sb.auth.signInWithPassword({
+            email: email.trim(),
+            password: password
+          });
+
+          if (error) {
+            let msg = 'Đăng nhập thất bại: ' + error.message;
+            if (error.message.includes('Invalid login credentials')) {
+              msg = 'Sai email hoặc mật khẩu, vui lòng kiểm tra lại.';
+            } else if (error.message.includes('Email not confirmed')) {
+              msg = 'Email chưa được xác nhận trong Supabase. Vui lòng kiểm tra hòm thư.';
+            }
+            setErrorMsg(msg);
+            setLoading(false);
+            return;
+          }
+
+          if (data && data.user) {
+            setSuccessMsg('Đăng nhập thành công! Đang tải hệ thống...');
+            SoundFX.correct();
+            setTimeout(() => {
+              onAuthSuccess(data.user);
+            }, 400);
+          }
+        } catch (err) {
+          setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
+          setLoading(false);
+        }
+      };
+
+      const handleRegister = async (e) => {
+        if (e) e.preventDefault();
+        setErrorMsg('');
+        setSuccessMsg('');
+
+        if (!fullName.trim() || !studentId.trim() || !email.trim() || !password || !confirmPassword) {
+          setErrorMsg('Vui lòng điền đầy đủ các thông tin yêu cầu.');
+          return;
+        }
+
+        if (password.length < 6) {
+          setErrorMsg('Mật khẩu cần tối thiểu 6 ký tự.');
+          return;
+        }
+
+        if (password !== confirmPassword) {
+          setErrorMsg('Mật khẩu xác nhận không khớp.');
+          return;
+        }
+
+        try {
+          setLoading(true);
+          const sb = getSupabaseClient();
+          if (!sb) {
+            setErrorMsg('Không thể kết nối máy chủ Supabase.');
+            setLoading(false);
+            return;
+          }
+
+          const { data, error } = await sb.auth.signUp({
+            email: email.trim(),
+            password: password,
+            options: {
+              data: {
+                full_name: fullName.trim(),
+                student_id: studentId.trim().toUpperCase()
+              }
+            }
+          });
+
+          if (error) {
+            let msg = 'Đăng ký thất bại: ' + error.message;
+            if (error.message.includes('User already registered')) {
+              msg = 'Email này đã được đăng ký tài khoản. Vui lòng chuyển sang Đăng Nhập.';
+            }
+            setErrorMsg(msg);
+            setLoading(false);
+            return;
+          }
+
+          if (data && data.user) {
+            if (data.session) {
+              setSuccessMsg('Đăng ký thành công! Đang vào hệ thống học tập...');
+              SoundFX.levelup();
+              setTimeout(() => {
+                onAuthSuccess(data.user);
+              }, 500);
+            } else {
+              setSuccessMsg('Tạo tài khoản thành công! Bạn có thể Đăng Nhập ngay bây giờ.');
+              SoundFX.correct();
+              setAuthMode('login');
+              setPassword('');
+              setConfirmPassword('');
+              setLoading(false);
+            }
+          }
+        } catch (err) {
+          setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
+          setLoading(false);
+        }
+      };
+
+      return (
+        <div className="min-h-screen flex flex-col justify-between selection:bg-[#007AFF] selection:text-white bg-gradient-to-br from-slate-50 via-blue-50/30 to-indigo-50/20 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-200">
+          {/* Top Bar with Brand & Dark Mode */}
+          <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-[10px] bg-gradient-to-b from-[#007AFF] to-[#0051a8] flex items-center justify-center text-white font-bold text-sm shadow-[0_2px_10px_rgba(0,122,255,0.35)] select-none">
+                🩺
+              </div>
+              <span className="text-sm font-bold text-slate-900 dark:text-white tracking-tight">
+                EduQuiz - Dược Lâm Sàng
+              </span>
+              <span className="hidden sm:inline-flex px-1.5 py-0.5 text-[9px] font-semibold tracking-wide rounded-full bg-blue-500/10 text-[#007AFF] dark:text-[#3898FF] border border-blue-500/20">
+                BY KIETTRAN-D4A
+              </span>
+            </div>
+
+            <button
+              onClick={() => setDarkMode(!darkMode)}
+              title={darkMode ? 'Chuyển giao diện Sáng' : 'Chuyển giao diện Tối'}
+              className="w-9 h-9 rounded-full bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] dark:hover:bg-white/[0.14] text-slate-700 dark:text-slate-300 flex items-center justify-center text-sm apple-press"
+            >
+              {darkMode ? '☀️' : '🌙'}
+            </button>
+          </div>
+
+          {/* Central Glass Card */}
+          <div className="flex-1 flex items-center justify-center px-4 py-8">
+            <div className="w-full max-w-md glass-surface rounded-3xl p-6 sm:p-8 shadow-2xl border border-black/[0.08] dark:border-white/[0.1] relative backdrop-blur-xl">
+              {/* Header Icon & Title */}
+              <div className="text-center mb-6">
+                <div className="inline-flex w-16 h-16 rounded-2xl bg-gradient-to-b from-[#007AFF] to-[#0051a8] items-center justify-center text-white text-3xl shadow-[0_8px_20px_rgba(0,122,255,0.35)] mb-3 select-none">
+                  🩺
+                </div>
+                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  EduQuiz - Dược Lâm Sàng
+                </h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                  Hệ Thống Ôn Thi Trắc Nghiệm Dược Lâm Sàng Chuyên Sâu<br />
+                  <span className="font-semibold text-[#007AFF] dark:text-[#3898FF]">BY KIETTRAN-D4A</span> • 376 Câu Hỏi Chuẩn Y Khoa
+                </p>
+              </div>
+
+              {/* Segmented Control (Tabs) */}
+              <div className="flex p-1 bg-black/[0.05] dark:bg-white/[0.08] rounded-xl mb-6">
+                <button
+                  type="button"
+                  id="auth-tab-login"
+                  onClick={() => { SoundFX.tick(); setAuthMode('login'); resetFields(); }}
+                  className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-all apple-press ${
+                    authMode === 'login'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Đăng Nhập
+                </button>
+                <button
+                  type="button"
+                  id="auth-tab-register"
+                  onClick={() => { SoundFX.tick(); setAuthMode('register'); resetFields(); }}
+                  className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-all apple-press ${
+                    authMode === 'register'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Đăng Ký Tài Khoản
+                </button>
+              </div>
+
+              {/* Alert Notifications */}
+              {errorMsg && (
+                <div id="auth-error-banner" className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs flex items-center gap-2">
+                  <span>⚠️</span>
+                  <span className="flex-1">{errorMsg}</span>
+                </div>
+              )}
+              {successMsg && (
+                <div id="auth-success-banner" className="mb-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs flex items-center gap-2">
+                  <span>✅</span>
+                  <span className="flex-1">{successMsg}</span>
+                </div>
+              )}
+
+              {/* LOGIN FORM (2 FIELDS ONLY) */}
+              {authMode === 'login' && (
+                <form id="login-form" onSubmit={handleLogin} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Địa chỉ Email
+                    </label>
+                    <input
+                      id="login-email-input"
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="Ví dụ: kiettran@gmail.com"
+                      className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        Mật khẩu
+                      </label>
+                    </div>
+                    <div className="relative">
+                      <input
+                        id="login-password-input"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Nhập mật khẩu"
+                        className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm"
+                      >
+                        {showPassword ? '🙈' : '👁️'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    id="login-submit-btn"
+                    type="submit"
+                    disabled={loading}
+                    className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-gradient-to-r from-[#007AFF] to-[#0051a8] text-white shadow-lg shadow-blue-500/25 hover:shadow-blue-500/40 apple-press transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                  >
+                    {loading ? (
+                      <>
+                        <span className="animate-spin">⏳</span>
+                        <span>Đang đăng nhập...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>🚀</span>
+                        <span>Đăng Nhập Vào Học</span>
+                      </>
+                    )}
+                  </button>
+
+                  <div className="text-center pt-2">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Chưa có tài khoản sinh viên?{' '}
+                      <button
+                        type="button"
+                        onClick={() => { SoundFX.tick(); setAuthMode('register'); resetFields(); }}
+                        className="font-bold text-[#007AFF] dark:text-[#3898FF] hover:underline"
+                      >
+                        Đăng ký ngay
+                      </button>
+                    </p>
+                  </div>
+                </form>
+              )}
+
+              {/* REGISTER FORM (4 FIELDS) */}
+              {authMode === 'register' && (
+                <form id="register-form" onSubmit={handleRegister} className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Họ và tên
+                    </label>
+                    <input
+                      id="register-fullname-input"
+                      type="text"
+                      required
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="Ví dụ: Nguyễn Văn A"
+                      className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Mã sinh viên
+                    </label>
+                    <input
+                      id="register-studentid-input"
+                      type="text"
+                      required
+                      value={studentId}
+                      onChange={(e) => setStudentId(e.target.value)}
+                      placeholder="Ví dụ: D4A-01"
+                      className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Địa chỉ Email
+                    </label>
+                    <input
+                      id="register-email-input"
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="Ví dụ: sinhvien@gmail.com"
+                      className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Mật khẩu (tối thiểu 6 ký tự)
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="register-password-input"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Nhập mật khẩu"
+                        className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm"
+                      >
+                        {showPassword ? '🙈' : '👁️'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Xác nhận mật khẩu
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="register-confirmpassword-input"
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Nhập lại mật khẩu"
+                        className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm"
+                      >
+                        {showConfirmPassword ? '🙈' : '👁️'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    id="register-submit-btn"
+                    type="submit"
+                    disabled={loading}
+                    className="w-full py-3 px-4 rounded-xl font-bold text-sm bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-500/25 hover:shadow-emerald-500/40 apple-press transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer pt-3"
+                  >
+                    {loading ? (
+                      <>
+                        <span className="animate-spin">⏳</span>
+                        <span>Đang tạo tài khoản...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>✨</span>
+                        <span>Tạo Tài Khoản & Bắt Đầu Học</span>
+                      </>
+                    )}
+                  </button>
+
+                  <div className="text-center pt-2">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Đã có tài khoản sinh viên?{' '}
+                      <button
+                        type="button"
+                        onClick={() => { SoundFX.tick(); setAuthMode('login'); resetFields(); }}
+                        className="font-bold text-[#007AFF] dark:text-[#3898FF] hover:underline"
+                      >
+                        Đăng nhập ngay
+                      </button>
+                    </p>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+
+          {/* Footer note */}
+          <div className="py-4 text-center text-xs text-slate-400 dark:text-slate-500">
+            Hệ Thống Trắc Nghiệm Y Dược • <span className="font-semibold text-slate-600 dark:text-slate-300">BY KIETTRAN-D4A</span> • Bảo mật Cloud Supabase
+          </div>
+        </div>
+      );
+    }
+
     // --- 10. MAIN APPLICATION COMPONENT ---
     function App() {
       const urlParams = new URLSearchParams(window.location.search);
+
+      // Student Authentication & Identity State
+      const [currentUser, setCurrentUser] = useState(null);
+      const [authChecking, setAuthChecking] = useState(true);
+      const [isStudentPopoverOpen, setIsStudentPopoverOpen] = useState(false);
+      const studentPopoverRef = useRef(null);
       const initialQ = parseInt(urlParams.get('q'), 10);
 
       // Separate question lists & indices per mode so switching modes NEVER clobbers another mode!
@@ -1758,6 +2210,140 @@
           handleSubmitExam();
         }
       }, [mode, examRunning, examSubmitted, examTimeRemaining]);
+
+      // --- STUDENT AUTH SESSION & DATA BINDING ---
+      useEffect(() => {
+        const handleClickOutside = (e) => {
+          if (studentPopoverRef.current && !studentPopoverRef.current.contains(e.target)) {
+            setIsStudentPopoverOpen(false);
+          }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+      }, []);
+
+      useEffect(() => {
+        const sb = getSupabaseClient();
+        if (!sb) {
+          setAuthChecking(false);
+          return;
+        }
+
+        sb.auth.getSession().then(({ data: { session } }) => {
+          if (session && session.user) {
+            setCurrentUser(session.user);
+            setSyncKey(session.user.id);
+            EduCloudSync.setSyncKey(session.user.id);
+          }
+          setAuthChecking(false);
+        }).catch(() => {
+          setAuthChecking(false);
+        });
+
+        const { data: { subscription } } = sb.auth.onAuthStateChange((_event, session) => {
+          if (session && session.user) {
+            setCurrentUser(session.user);
+            setSyncKey(session.user.id);
+            EduCloudSync.setSyncKey(session.user.id);
+          } else {
+            setCurrentUser(null);
+          }
+        });
+
+        return () => {
+          if (subscription && subscription.unsubscribe) subscription.unsubscribe();
+        };
+      }, []);
+
+      useEffect(() => {
+        if (!currentUser) return;
+        const userKey = currentUser.id;
+        setSyncStatus('syncing');
+        EduCloudSync.pull(userKey).then((cloudData) => {
+          if (cloudData) {
+            const cloudNotes = cloudData.notes || cloudData;
+            if (cloudNotes && typeof cloudNotes === 'object') {
+              setNotes(prev => {
+                const merged = { ...prev, ...cloudNotes };
+                Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
+                return merged;
+              });
+            }
+            if (cloudData.leitnerBoxes) {
+              setLeitnerBoxes(prev => {
+                const m = {
+                  box1: Array.from(new Set([...prev.box1, ...(cloudData.leitnerBoxes.box1 || [])])),
+                  box2: Array.from(new Set([...prev.box2, ...(cloudData.leitnerBoxes.box2 || [])])),
+                  box3: Array.from(new Set([...prev.box3, ...(cloudData.leitnerBoxes.box3 || [])]))
+                };
+                try { localStorage.setItem(SK.leitnerBoxes, JSON.stringify(m)); } catch (e) {}
+                return m;
+              });
+            }
+            if (cloudData.gamification) {
+              setGamification(prev => {
+                const m = {
+                  ...prev,
+                  exp: Math.max(prev.exp || 0, cloudData.gamification.exp || 0),
+                  bestStreak: Math.max(prev.bestStreak || 0, cloudData.gamification.bestStreak || 0),
+                  totalAnswered: Math.max(prev.totalAnswered || 0, cloudData.gamification.totalAnswered || 0),
+                  totalCorrect: Math.max(prev.totalCorrect || 0, cloudData.gamification.totalCorrect || 0)
+                };
+                try { localStorage.setItem(SK.gamification, JSON.stringify(m)); } catch (e) {}
+                return m;
+              });
+            }
+            if (cloudData.flagged) setFlagged(prev => ({ ...prev, ...cloudData.flagged }));
+            if (cloudData.userAnswers) setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+            if (cloudData.currentIndex !== undefined && cloudData.currentIndex !== null) {
+              setPracticeIndex(cloudData.currentIndex);
+            }
+            setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
+          }
+          setSyncStatus('synced');
+        }).catch(() => setSyncStatus('synced'));
+      }, [currentUser]);
+
+      const handleLogout = async () => {
+        if (window.confirm('Bạn có chắc chắn muốn đăng xuất? Tiến độ học tập sẽ được lưu vào đám mây và dọn sạch bộ nhớ tạm trên máy tính.')) {
+          try {
+            const sb = getSupabaseClient();
+            if (sb && currentUser) {
+              const studentInfo = {
+                fullName: currentUser.user_metadata?.full_name || 'Sinh viên',
+                studentId: currentUser.user_metadata?.student_id || 'D4A',
+                email: currentUser.email
+              };
+              await EduCloudSync.push({
+                notes,
+                leitnerBoxes,
+                gamification,
+                flagged,
+                userAnswers,
+                currentIndex: practiceIndex,
+                studentInfo
+              }, currentUser.id);
+              await sb.auth.signOut();
+            }
+          } catch (e) {
+            console.warn('Sign out push error:', e);
+          }
+
+          Object.values(SK).forEach(k => {
+            if (k !== SK.darkMode) {
+              try { localStorage.removeItem(k); } catch (e) {}
+            }
+          });
+
+          setCurrentUser(null);
+          setIsStudentPopoverOpen(false);
+          setUserAnswers({});
+          setFlagged({});
+          setGamification({ exp: 0, bestStreak: 0, totalAnswered: 0, totalCorrect: 0 });
+          setNotes({});
+          SoundFX.tick();
+        }
+      };
 
       // --- INDEXEDDB & CLOUD SYNC HYDRATION ---
       useEffect(() => {
@@ -3107,6 +3693,39 @@
         ));
       };
 
+      const studentName = currentUser?.user_metadata?.full_name || currentUser?.email?.split('@')[0] || 'Sinh viên';
+      const studentCode = currentUser?.user_metadata?.student_id || 'D4A';
+
+      if (authChecking) {
+        return (
+          <div className={`min-h-screen flex items-center justify-center ${darkMode ? 'dark bg-slate-950 text-white' : 'bg-slate-50 text-slate-900'}`}>
+            <div className="flex flex-col items-center gap-4">
+              <div className="w-16 h-16 rounded-2xl bg-gradient-to-b from-[#007AFF] to-[#0051a8] flex items-center justify-center text-white text-3xl shadow-[0_8px_20px_rgba(0,122,255,0.35)] animate-pulse select-none">
+                🩺
+              </div>
+              <div className="text-center">
+                <h2 className="text-base font-bold">EduQuiz - Dược Lâm Sàng</h2>
+                <p className="text-xs text-slate-500 mt-1">Đang khởi tạo hệ thống bảo mật sinh viên...</p>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      if (!currentUser) {
+        return (
+          <AuthScreen
+            onAuthSuccess={(user) => {
+              setCurrentUser(user);
+              setSyncKey(user.id);
+              EduCloudSync.setSyncKey(user.id);
+            }}
+            darkMode={darkMode}
+            setDarkMode={setDarkMode}
+          />
+        );
+      }
+
       return (
         <div className="flex flex-col min-h-screen overflow-x-hidden selection:bg-[#007AFF] selection:text-white">
           {/* STICKY LIQUID GLASS HEADER */}
@@ -3155,6 +3774,89 @@
                 >
                   {darkMode ? '☀️' : '🌙'}
                 </button>
+
+                {/* Student Profile Capsule & Popover */}
+                <div className="relative" ref={studentPopoverRef}>
+                  <button
+                    id="student-profile-capsule-btn"
+                    onClick={() => { SoundFX.tick(); setIsStudentPopoverOpen(v => !v); }}
+                    title={`Hồ sơ sinh viên: ${studentName} (${studentCode})`}
+                    className={`px-2 min-[360px]:px-2.5 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold flex items-center gap-1 sm:gap-1.5 apple-press transition-all border whitespace-nowrap ${
+                      isStudentPopoverOpen
+                        ? 'bg-[#007AFF] text-white border-[#007AFF] shadow-sm'
+                        : 'bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] dark:hover:bg-white/[0.14] text-slate-800 dark:text-slate-200 border-black/5 dark:border-white/10'
+                    }`}
+                  >
+                    <span>👤</span>
+                    <span className="max-w-[100px] min-[380px]:max-w-[140px] sm:max-w-[180px] truncate">
+                      {studentName} <span className="text-[10px] opacity-75 font-mono">({studentCode})</span>
+                    </span>
+                    <span className={`text-[9px] transition-transform duration-200 ${isStudentPopoverOpen ? 'rotate-180' : ''}`}>▾</span>
+                  </button>
+
+                  {/* Student Popover Dropdown */}
+                  {isStudentPopoverOpen && (
+                    <div className="absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl p-4 glass-surface shadow-2xl border border-black/10 dark:border-white/10 z-50 animate-in fade-in duration-150 backdrop-blur-xl">
+                      {/* Identity header */}
+                      <div className="flex items-center gap-3 pb-3 border-b border-black/[0.06] dark:border-white/[0.08]">
+                        <div className="w-10 h-10 rounded-xl bg-gradient-to-b from-[#007AFF] to-[#0051a8] flex items-center justify-center text-white text-base font-bold shadow-md flex-shrink-0">
+                          🩺
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                            {studentName}
+                          </h4>
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            <span className="px-1.5 py-0.2 rounded text-[10px] font-mono font-bold bg-blue-500/15 text-[#007AFF] dark:text-[#3898FF]">
+                              {studentCode}
+                            </span>
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                              {currentUser?.email}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Learning stats */}
+                      <div className="py-2.5 space-y-2 text-xs border-b border-black/[0.06] dark:border-white/[0.08]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500 dark:text-slate-400">Tiến độ ôn thi:</span>
+                          <span className="font-semibold text-slate-800 dark:text-slate-200 font-mono">
+                            {Object.keys(userAnswers).length}/376 câu
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500 dark:text-slate-400">Điểm tích lũy:</span>
+                          <span className="font-bold text-amber-600 dark:text-amber-400">
+                            {gamification.exp || 0} XP ({currentRank.shortName})
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-500 dark:text-slate-400">Đồng bộ Cloud:</span>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
+                            Đã kết nối Supabase
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Logout button */}
+                      <div className="pt-2.5">
+                        <button
+                          id="student-logout-btn"
+                          onClick={() => { SoundFX.tick(); handleLogout(); }}
+                          className="w-full py-2 px-3 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-bold flex items-center justify-center gap-2 apple-press transition-colors cursor-pointer"
+                        >
+                          <span>🚪</span>
+                          <span>Đăng Xuất (Logout)</span>
+                        </button>
+                        <p className="text-[10px] text-slate-400 dark:text-slate-500 text-center mt-1.5">
+                          Tự động lưu bài làm lên Cloud & xóa bộ nhớ tạm
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {/* Direct Cloud Sync Status Button */}
                 <button
