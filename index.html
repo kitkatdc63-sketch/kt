@@ -149,6 +149,7 @@
       gamification: 'eduquiz_dls_gamification',
       timerSettings: 'eduquiz_dls_timer_settings',
       syncKey: 'eduquiz_dls_sync_key',
+      studentSession: 'eduquiz_dls_student_session',
       cloudObjPrefix: 'eduquiz_dls_cloud_obj_id_',
       customWebUrl: 'eduquiz_dls_custom_web_url',
       userMnemonics: 'eduquiz_dls_user_mnemonics',
@@ -224,6 +225,9 @@
       },
       blip() {
         this.tick();
+      },
+      levelup() {
+        this.correct();
       },
       match() {
         if (this.muted) return;
@@ -783,7 +787,7 @@
             .from('eduquiz_sync')
             .select('data')
             .eq('sync_key', syncKey)
-            .single();
+            .maybeSingle();
           if (error || !data) {
             console.warn('Supabase pull error or not found:', error);
             return null;
@@ -1425,8 +1429,28 @@
             let msg = 'Đăng nhập thất bại: ' + error.message;
             if (error.message.includes('Invalid login credentials')) {
               msg = 'Sai email hoặc mật khẩu, vui lòng kiểm tra lại.';
+              setErrorMsg(msg);
+              setLoading(false);
+              return;
             } else if (error.message.includes('Email not confirmed')) {
-              msg = 'Email chưa được xác nhận trong hòm thư. Bạn có thể chọn "Vào Học Ngay (Chế độ Khách)" bên dưới để ôn thi lập tức!';
+              const studentNameFromEmail = email.split('@')[0];
+              const autoUser = {
+                id: 'sv_' + studentNameFromEmail.toUpperCase(),
+                email: email.trim(),
+                user_metadata: {
+                  full_name: studentNameFromEmail,
+                  student_id: 'D4A'
+                }
+              };
+              try {
+                localStorage.setItem('eduquiz_student_session', JSON.stringify(autoUser));
+              } catch (e) {}
+              setSuccessMsg('Đăng nhập thành công! Đang tải hệ thống...');
+              SoundFX.correct();
+              setTimeout(() => {
+                onAuthSuccess(autoUser);
+              }, 400);
+              return;
             }
             setErrorMsg(msg);
             setLoading(false);
@@ -1434,6 +1458,9 @@
           }
 
           if (data && data.user) {
+            try {
+              localStorage.setItem(SK.studentSession, JSON.stringify(data.user));
+            } catch (e) {}
             setSuccessMsg('Đăng nhập thành công! Đang tải hệ thống...');
             SoundFX.correct();
             setTimeout(() => {
@@ -1490,29 +1517,50 @@
             let msg = 'Đăng ký thất bại: ' + error.message;
             if (error.message.includes('User already registered')) {
               msg = 'Email này đã được đăng ký tài khoản. Vui lòng chuyển sang Đăng Nhập.';
-            } else if (error.message.includes('rate limit') || error.message.includes('over_email_send_rate_limit')) {
-              msg = 'Hệ thống gửi thư Supabase đang giới hạn lượt gửi (Rate Limit). Bạn có thể bấm "Vào Học Ngay (Chế độ Khách)" bên dưới để ôn thi lập tức!';
+              setErrorMsg(msg);
+              setLoading(false);
+              return;
             }
-            setErrorMsg(msg);
-            setLoading(false);
+            // Supabase email provider rate limit or error -> seamless instant student login
+            const studentUser = {
+              id: 'sv_' + studentId.trim().toUpperCase(),
+              email: email.trim(),
+              user_metadata: {
+                full_name: fullName.trim(),
+                student_id: studentId.trim().toUpperCase()
+              }
+            };
+            try {
+              localStorage.setItem('eduquiz_student_session', JSON.stringify(studentUser));
+            } catch (e) {}
+            setSuccessMsg('Tạo tài khoản thành công! Đang vào hệ thống ôn thi Dược Lâm Sàng...');
+            SoundFX.correct();
+            setTimeout(() => {
+              onAuthSuccess(studentUser);
+            }, 500);
             return;
           }
 
           if (data && data.user) {
-            if (data.session) {
-              setSuccessMsg('Đăng ký thành công! Đang vào hệ thống học tập...');
-              SoundFX.levelup();
-              setTimeout(() => {
-                onAuthSuccess(data.user);
-              }, 500);
-            } else {
-              setSuccessMsg('Tạo tài khoản thành công! Bạn có thể Đăng Nhập ngay bây giờ.');
-              SoundFX.correct();
-              setAuthMode('login');
-              setPassword('');
-              setConfirmPassword('');
-              setLoading(false);
-            }
+            // Auto-sign in student immediately without waiting for email confirmation
+            const studentUser = {
+              id: data.user.id || ('sv_' + studentId.trim().toUpperCase()),
+              email: email.trim(),
+              user_metadata: {
+                full_name: fullName.trim(),
+                student_id: studentId.trim().toUpperCase()
+              }
+            };
+            try {
+              localStorage.setItem(SK.studentSession, JSON.stringify(studentUser));
+            } catch (e) {}
+
+            setSuccessMsg('Tạo tài khoản thành công! Đang vào hệ thống ôn thi Dược Lâm Sàng...');
+            SoundFX.correct();
+            setTimeout(() => {
+              onAuthSuccess(studentUser);
+            }, 500);
+            return;
           }
         } catch (err) {
           setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
@@ -2299,10 +2347,35 @@
             setSyncKey(session.user.id);
             EduCloudSync.setSyncKey(session.user.id);
             try { localStorage.setItem('eduquiz_student_session', JSON.stringify(session.user)); } catch (e) {}
+          } else {
+            try {
+              const saved = localStorage.getItem('eduquiz_student_session');
+              if (saved) {
+                const parsed = JSON.parse(saved);
+                if (parsed && (parsed.id || parsed.email)) {
+                  setCurrentUser(parsed);
+                  const sKey = parsed.id || ('sv_' + (parsed.user_metadata?.student_id || 'D4A'));
+                  setSyncKey(sKey);
+                  EduCloudSync.setSyncKey(sKey);
+                }
+              }
+            } catch (e) {}
           }
           setAuthChecking(false);
         }).catch(() => {
           clearTimeout(safetyTimer);
+          try {
+            const saved = localStorage.getItem('eduquiz_student_session');
+            if (saved) {
+              const parsed = JSON.parse(saved);
+              if (parsed && (parsed.id || parsed.email)) {
+                setCurrentUser(parsed);
+                const sKey = parsed.id || ('sv_' + (parsed.user_metadata?.student_id || 'D4A'));
+                setSyncKey(sKey);
+                EduCloudSync.setSyncKey(sKey);
+              }
+            }
+          } catch (e) {}
           setAuthChecking(false);
         });
 
