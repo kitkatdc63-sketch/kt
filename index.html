@@ -780,7 +780,8 @@
             flagged: syncData?.flagged || null,
             userAnswers: syncData?.userAnswers || null,
             currentIndex: syncData?.currentIndex !== undefined ? syncData.currentIndex : null,
-            studentInfo: syncData?.studentInfo || null
+            studentInfo: syncData?.studentInfo || null,
+            userMnemonics: syncData?.userMnemonics || null
           };
           if (!sb) {
             console.warn('Supabase client not loaded, checking window.supabase');
@@ -1210,7 +1211,7 @@
             </div>
 
             <div className="mt-5 pt-3 border-t border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between text-[11px] text-slate-500">
-              <span>Sổ tay Dược Lâm Sàng • 376 Câu Chuẩn PDF</span>
+              <span>Sổ tay Dược Lâm Sàng • {RAW_QUESTIONS.length} Câu Chuẩn PDF</span>
               <span className="font-semibold">BY KIETTRAN-D4A</span>
             </div>
           </div>
@@ -1403,9 +1404,9 @@
     };
 
 
-    // --- 9.5. DƯỢC LÂM SÀNG AUTH SCREEN (APPLE GLASSMORPHISM + EMAIL OTP VERIFICATION) ---
+    // --- 9.5. DƯỢC LÂM SÀNG AUTH SCREEN (APPLE GLASSMORPHISM + EMAIL LINK VERIFICATION) ---
     function AuthScreen({ onAuthSuccess, darkMode, setDarkMode }) {
-      const [authMode, setAuthMode] = useState('login'); // 'login' | 'register' | 'verify_otp'
+      const [authMode, setAuthMode] = useState('login'); // 'login' | 'register' | 'verify_email'
 
       // Form fields
       const [fullName, setFullName] = useState('');
@@ -1414,10 +1415,8 @@
       const [password, setPassword] = useState('');
       const [confirmPassword, setConfirmPassword] = useState('');
 
-      // Email OTP state
+      // Email verification state
       const [pendingEmail, setPendingEmail] = useState('');
-      const [otpCode, setOtpCode] = useState('');
-      const [otpFlowType, setOtpFlowType] = useState('signup'); // 'signup' | 'email'
       const [resendCooldown, setResendCooldown] = useState(0);
 
       const [showPassword, setShowPassword] = useState(false);
@@ -1471,7 +1470,6 @@
               return;
             }
             if (error.message.includes('Email not confirmed')) {
-              // Strictly require real Email OTP verification before allowing access
               try {
                 await sb.auth.resend({
                   type: 'signup',
@@ -1480,11 +1478,9 @@
                 });
               } catch (resendErr) {}
               setPendingEmail(cleanEmail);
-              setOtpFlowType('signup');
-              setOtpCode('');
               setResendCooldown(60);
-              setAuthMode('verify_otp');
-              setSuccessMsg('Tài khoản chưa kích hoạt! Hệ thống vừa gửi mã OTP xác nhận về hộp thư Email thật của bạn.');
+              setAuthMode('verify_email');
+              setSuccessMsg('Tài khoản chưa kích hoạt! Hệ thống vừa gửi lại thư xác nhận về hộp thư Email thật của bạn.');
               setLoading(false);
               return;
             }
@@ -1500,54 +1496,6 @@
               onAuthSuccess(data.user);
             }, 350);
           }
-        } catch (err) {
-          setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
-          setLoading(false);
-        }
-      };
-
-      const handleSendLoginOtp = async () => {
-        setErrorMsg('');
-        setSuccessMsg('');
-        const cleanEmail = email.trim().toLowerCase();
-        if (!cleanEmail) {
-          setErrorMsg('Vui lòng nhập Địa chỉ Email ở ô phía trên trước khi lấy mã OTP.');
-          return;
-        }
-        try {
-          setLoading(true);
-          const sb = getSupabaseClient();
-          if (!sb) {
-            setErrorMsg('Không thể kết nối máy chủ Supabase.');
-            setLoading(false);
-            return;
-          }
-          const { error } = await sb.auth.signInWithOtp({
-            email: cleanEmail,
-            options: {
-              shouldCreateUser: false,
-              emailRedirectTo: window.location.href.split('#')[0].split('?')[0]
-            }
-          });
-          if (error) {
-            let msg = 'Không thể gửi mã OTP: ' + error.message;
-            if (error.message.includes('Signups not allowed for otp')) {
-              msg = 'Email này chưa đăng ký tài khoản sinh viên. Vui lòng chuyển sang tab Đăng Ký Tài Khoản!';
-            } else if (error.message.toLowerCase().includes('rate limit') || error.status === 429) {
-              msg = 'Hệ thống gửi thư đang vượt giới hạn lượt gửi/giờ của gói mặc định. Vui lòng thử lại sau ít phút hoặc cấu hình Gmail SMTP trên Supabase.';
-            }
-            setErrorMsg(msg);
-            setLoading(false);
-            return;
-          }
-          SoundFX.tick();
-          setPendingEmail(cleanEmail);
-          setOtpFlowType('email');
-          setOtpCode('');
-          setResendCooldown(60);
-          setAuthMode('verify_otp');
-          setSuccessMsg(`Đã gửi mã OTP đăng nhập đến hộp thư ${cleanEmail}. Vui lòng mở Email để lấy mã!`);
-          setLoading(false);
         } catch (err) {
           setErrorMsg('Lỗi kết nối: ' + (err.message || 'Vui lòng thử lại.'));
           setLoading(false);
@@ -1601,7 +1549,7 @@
             if (error.message.includes('User already registered')) {
               msg = 'Email này đã được đăng ký tài khoản. Vui lòng chuyển sang tab Đăng Nhập.';
             } else if (error.message.toLowerCase().includes('rate limit') || error.message.includes('over_email_send_rate_limit') || error.status === 429) {
-              msg = 'Hệ thống gửi thư mặc định của Supabase đang vượt giới hạn (~4 email/giờ). Vui lòng cấu hình Gmail SMTP trên Supabase Dashboard để gửi mã OTP không giới hạn!';
+              msg = 'Hệ thống gửi thư mặc định của Supabase đang vượt giới hạn (~4 email/giờ). Vui lòng thử lại sau ít phút!';
             }
             setErrorMsg(msg);
             setLoading(false);
@@ -1609,7 +1557,6 @@
           }
 
           if (data && data.user) {
-            // Detect existing confirmed account when Supabase email enumeration protection is active
             if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
               setErrorMsg('Email này đã được đăng ký trước đó. Vui lòng chuyển sang tab Đăng Nhập!');
               setLoading(false);
@@ -1617,7 +1564,6 @@
             }
 
             if (data.session) {
-              // Only happens if email confirmations are turned off on Supabase server
               setSuccessMsg('Đăng ký thành công! Đang vào hệ thống học tập...');
               SoundFX.correct();
               setTimeout(() => {
@@ -1626,14 +1572,11 @@
               return;
             }
 
-            // Standard Email OTP verification step: student MUST open real email inbox to get code
             SoundFX.tick();
             setPendingEmail(cleanEmail);
-            setOtpFlowType('signup');
-            setOtpCode('');
             setResendCooldown(60);
-            setAuthMode('verify_otp');
-            setSuccessMsg(`Đã gửi mã xác nhận OTP về hộp thư thật ${cleanEmail}. Vui lòng mở Email lấy mã nhập vào bên dưới!`);
+            setAuthMode('verify_email');
+            setSuccessMsg(`Đã gửi thư xác nhận về hộp thư thật ${cleanEmail}. Vui lòng mở Email và bấm vào liên kết xác nhận!`);
             setLoading(false);
           }
         } catch (err) {
@@ -1642,68 +1585,7 @@
         }
       };
 
-      const handleVerifyOtp = async (e) => {
-        if (e) e.preventDefault();
-        setErrorMsg('');
-        setSuccessMsg('');
-
-        const cleanToken = otpCode.replace(/\s+/g, '').trim();
-        if (!cleanToken || cleanToken.length < 6) {
-          setErrorMsg('Vui lòng nhập đầy đủ mã xác nhận OTP (từ 6 chữ số) được gửi tới hộp thư Email của bạn.');
-          return;
-        }
-
-        try {
-          setLoading(true);
-          const sb = getSupabaseClient();
-          if (!sb) {
-            setErrorMsg('Không thể kết nối máy chủ Supabase.');
-            setLoading(false);
-            return;
-          }
-
-          let res = await sb.auth.verifyOtp({
-            email: pendingEmail,
-            token: cleanToken,
-            type: otpFlowType
-          });
-
-          // Fallback between 'signup' and 'email' OTP types so both templates work seamlessly
-          if (res.error && otpFlowType === 'signup') {
-            const fallbackRes = await sb.auth.verifyOtp({
-              email: pendingEmail,
-              token: cleanToken,
-              type: 'email'
-            });
-            if (!fallbackRes.error) res = fallbackRes;
-          }
-
-          if (res.error) {
-            setErrorMsg('Mã OTP không chính xác hoặc đã hết hạn. Vui lòng kiểm tra lại hộp thư Email hoặc bấm "Gửi lại mã mới".');
-            SoundFX.wrong();
-            setLoading(false);
-            return;
-          }
-
-          if (res.data && res.data.user) {
-            setSuccessMsg('Xác thực Email thật thành công! Đang mở khóa ngân hàng 376 câu Dược Lâm Sàng...');
-            SoundFX.correct();
-            setTimeout(() => {
-              onAuthSuccess(res.data.user);
-            }, 450);
-          } else {
-            setSuccessMsg('Xác thực thành công! Vui lòng đăng nhập để vào học.');
-            setAuthMode('login');
-            setEmail(pendingEmail);
-            setLoading(false);
-          }
-        } catch (err) {
-          setErrorMsg('Lỗi xác thực OTP: ' + (err.message || 'Vui lòng thử lại.'));
-          setLoading(false);
-        }
-      };
-
-      const handleResendOtp = async () => {
+      const handleResendEmail = async () => {
         if (resendCooldown > 0 || !pendingEmail) return;
         setErrorMsg('');
         setSuccessMsg('');
@@ -1715,29 +1597,16 @@
             setLoading(false);
             return;
           }
-          let resErr = null;
-          if (otpFlowType === 'signup') {
-            const { error } = await sb.auth.resend({
-              type: 'signup',
-              email: pendingEmail,
-              options: { emailRedirectTo: window.location.href.split('#')[0].split('?')[0] }
-            });
-            resErr = error;
-          } else {
-            const { error } = await sb.auth.signInWithOtp({
-              email: pendingEmail,
-              options: {
-                shouldCreateUser: false,
-                emailRedirectTo: window.location.href.split('#')[0].split('?')[0]
-              }
-            });
-            resErr = error;
-          }
+          const { error: resErr } = await sb.auth.resend({
+            type: 'signup',
+            email: pendingEmail,
+            options: { emailRedirectTo: window.location.href.split('#')[0].split('?')[0] }
+          });
 
           if (resErr) {
-            let msg = 'Không thể gửi lại mã: ' + resErr.message;
+            let msg = 'Không thể gửi lại thư xác nhận: ' + resErr.message;
             if (resErr.message.toLowerCase().includes('rate limit') || resErr.status === 429) {
-              msg = 'Đang vượt giới hạn gửi thư mỗi giờ của Supabase mặc định. Vui lòng đợi ít phút hoặc gắn Gmail SMTP vào Supabase.';
+              msg = 'Đang vượt giới hạn gửi thư mỗi giờ của Supabase mặc định. Vui lòng đợi ít phút rồi thử lại.';
             }
             setErrorMsg(msg);
             setLoading(false);
@@ -1746,10 +1615,10 @@
 
           SoundFX.tick();
           setResendCooldown(60);
-          setSuccessMsg(`Đã gửi lại mã xác nhận mới tới ${pendingEmail}. Vui lòng kiểm tra cả mục Hộp thư đến và Thư rác (Spam)!`);
+          setSuccessMsg(`Đã gửi lại thư xác nhận mới tới ${pendingEmail}. Vui lòng kiểm tra cả mục Hộp thư đến và Thư rác (Spam)!`);
           setLoading(false);
         } catch (err) {
-          setErrorMsg('Lỗi gửi lại mã: ' + (err.message || 'Vui lòng thử lại.'));
+          setErrorMsg('Lỗi gửi lại thư: ' + (err.message || 'Vui lòng thử lại.'));
           setLoading(false);
         }
       };
@@ -1792,12 +1661,12 @@
                 </h1>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
                   Hệ Thống Ôn Thi Trắc Nghiệm Dược Lâm Sàng Chuyên Sâu<br />
-                  <span className="font-semibold text-[#007AFF] dark:text-[#3898FF]">BY KIETTRAN-D4A</span> • 376 Câu Hỏi Chuẩn Y Khoa
+                  <span className="font-semibold text-[#007AFF] dark:text-[#3898FF]">BY KIETTRAN-D4A</span> • {RAW_QUESTIONS.length} Câu Hỏi Chuẩn Y Khoa
                 </p>
               </div>
 
-              {/* Segmented Control (Tabs) - Hidden while verifying OTP */}
-              {authMode !== 'verify_otp' && (
+              {/* Segmented Control (Tabs) - Hidden while verifying email */}
+              {authMode !== 'verify_email' && (
                 <div className="flex p-1 bg-black/[0.05] dark:bg-white/[0.08] rounded-xl mb-6">
                   <button
                     type="button"
@@ -1864,15 +1733,6 @@
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
                         Mật khẩu email
                       </label>
-                      <button
-                        type="button"
-                        id="login-otp-shortcut-btn"
-                        disabled={loading}
-                        onClick={handleSendLoginOtp}
-                        className="text-[11px] font-semibold text-[#007AFF] dark:text-[#3898FF] hover:underline disabled:opacity-50"
-                      >
-                        Đăng nhập bằng mã OTP Email?
-                      </button>
                     </div>
                     <div className="relative">
                       <input
@@ -1922,14 +1782,14 @@
                         onClick={() => { SoundFX.tick(); setAuthMode('register'); resetFields(); }}
                         className="font-bold text-[#007AFF] dark:text-[#3898FF] hover:underline"
                       >
-                        Đăng ký & xác thực OTP ngay
+                        Đăng ký ngay
                       </button>
                     </p>
                   </div>
                 </form>
               )}
 
-              {/* REGISTER FORM (4 IDENTITY FIELDS + EMAIL OTP) */}
+              {/* REGISTER FORM (4 IDENTITY FIELDS + EMAIL LINK) */}
               {authMode === 'register' && (
                 <form id="register-form" onSubmit={handleRegister} className="space-y-3.5">
                   <div>
@@ -1989,6 +1849,7 @@
                         id="register-password-input"
                         type={showPassword ? 'text' : 'password'}
                         autoComplete="new-password"
+                        minLength={6}
                         required
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
@@ -2014,6 +1875,7 @@
                         id="register-confirmpassword-input"
                         type={showConfirmPassword ? 'text' : 'password'}
                         autoComplete="new-password"
+                        minLength={6}
                         required
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
@@ -2065,8 +1927,8 @@
               )}
 
               {/* STEP 2: EMAIL LINK CONFIRMATION SCREEN */}
-              {authMode === 'verify_otp' && (
-                <div id="verify-otp-form" className="space-y-4">
+              {authMode === 'verify_email' && (
+                <div id="verify-email-panel" className="space-y-4">
                   <div className="p-4 rounded-2xl bg-blue-500/[0.07] dark:bg-blue-500/[0.12] border border-blue-500/20 text-center space-y-2">
                     <div className="text-3xl">📩</div>
                     <div className="text-sm font-bold text-slate-900 dark:text-white">
@@ -2080,7 +1942,7 @@
                     </div>
                     <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed pt-1">
                       1. Mở Gmail (kiểm tra cả mục <strong>Thư rác / Spam</strong> nếu chưa thấy).<br />
-                      2. Bấm vào nút <strong>Confirm your mail</strong> trong thư — web sẽ tự động mở khóa vào học 376 câu ngay!
+                      2. Bấm vào nút <strong>Confirm your mail</strong> trong thư — web sẽ tự động mở khóa vào học {RAW_QUESTIONS.length} câu ngay!
                     </p>
                   </div>
 
@@ -2101,9 +1963,9 @@
                   <div className="flex items-center justify-between pt-1 text-xs">
                     <button
                       type="button"
-                      id="otp-resend-btn"
+                      id="resend-email-btn"
                       disabled={loading || resendCooldown > 0}
-                      onClick={handleResendOtp}
+                      onClick={handleResendEmail}
                       className="font-semibold text-[#007AFF] dark:text-[#3898FF] hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
                     >
                       {resendCooldown > 0
@@ -2115,7 +1977,7 @@
                       type="button"
                       onClick={() => {
                         SoundFX.tick();
-                        setAuthMode(otpFlowType === 'signup' ? 'register' : 'login');
+                        setAuthMode('register');
                         resetFields();
                       }}
                       className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 font-medium"
@@ -2130,7 +1992,7 @@
 
           {/* Footer note */}
           <div className="py-4 text-center text-xs text-slate-400 dark:text-slate-500">
-            Hệ Thống Trắc Nghiệm Y Dược • <span className="font-semibold text-slate-600 dark:text-slate-300">BY KIETTRAN-D4A</span> • Xác thực Email OTP Supabase
+            Hệ Thống Trắc Nghiệm Y Dược • <span className="font-semibold text-slate-600 dark:text-slate-300">BY KIETTRAN-D4A</span> • Bảo mật Cloud Supabase
           </div>
         </div>
       );
@@ -2556,7 +2418,7 @@
       }, []);
 
       useEffect(() => {
-        // Purge any legacy unverified/guest local session keys so strict Email OTP auth is enforced
+        // Purge any legacy unverified/guest local session keys so strict Email auth is enforced
         try {
           localStorage.removeItem('eduquiz_student_session');
           localStorage.removeItem('eduquiz_dls_student_session');
@@ -2663,63 +2525,96 @@
           userAnswers,
           currentIndex: practiceIndex,
           studentInfo,
+          userMnemonics: userCustomMnemonics,
           ...overrides
         };
       };
 
+      // --- UNIFIED SEQUENTIAL HYDRATION (IndexedDB first -> Cloud pull merge after) ---
       useEffect(() => {
         if (!currentUser) return;
-        const userKey = currentUser.id;
-        setSyncStatus('syncing');
-        EduCloudSync.pull(userKey).then((cloudData) => {
-          if (cloudData) {
-            const cloudNotes = extractCloudNotes(cloudData);
-            if (cloudNotes) {
-              setNotes(prev => {
-                const merged = { ...prev, ...cloudNotes };
-                Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
-                return merged;
-              });
+        let cancelled = false;
+        const hydrateAll = async () => {
+          try {
+            const localNotes = await EduNotesDB.getAll();
+            if (!cancelled && localNotes && Object.keys(localNotes).length > 0) {
+              setNotes(prev => ({ ...localNotes, ...prev }));
             }
-            if (cloudData.leitnerBoxes) {
-              setLeitnerBoxes(prev => {
-                const m = {
-                  box1: Array.from(new Set([...prev.box1, ...(cloudData.leitnerBoxes.box1 || [])])),
-                  box2: Array.from(new Set([...prev.box2, ...(cloudData.leitnerBoxes.box2 || [])])),
-                  box3: Array.from(new Set([...prev.box3, ...(cloudData.leitnerBoxes.box3 || [])]))
-                };
-                try { localStorage.setItem(SK.leitnerBoxes, JSON.stringify(m)); } catch (e) {}
-                return m;
-              });
-            }
-            if (cloudData.gamification) {
-              setGamification(prev => {
-                const m = {
-                  ...prev,
-                  exp: Math.max(prev.exp || 0, cloudData.gamification.exp || 0),
-                  bestStreak: Math.max(prev.bestStreak || 0, cloudData.gamification.bestStreak || 0),
-                  totalAnswered: Math.max(prev.totalAnswered || 0, cloudData.gamification.totalAnswered || 0),
-                  totalCorrect: Math.max(prev.totalCorrect || 0, cloudData.gamification.totalCorrect || 0)
-                };
-                try { localStorage.setItem(SK.gamification, JSON.stringify(m)); } catch (e) {}
-                return m;
-              });
-            }
-            if (cloudData.flagged) setFlagged(prev => ({ ...prev, ...cloudData.flagged }));
-            if (cloudData.userAnswers) {
-              setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
-              hydratePracticeStatesFromUserAnswers(cloudData.userAnswers);
-            }
-            if (cloudData.currentIndex !== undefined && cloudData.currentIndex !== null) {
-              const idxNum = Number(cloudData.currentIndex);
-              if (Number.isInteger(idxNum)) {
-                setPracticeIndex(Math.max(0, Math.min(RAW_QUESTIONS.length - 1, idxNum)));
-              }
-            }
-            setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
+          } catch (e) {}
+
+          const urlSync = urlParams.get('sync');
+          const urlCid = urlParams.get('cid');
+          const pullKey = urlSync ? EduCloudSync.normalizeKey(urlSync) : currentUser.id;
+          if (urlCid && pullKey) {
+            try { localStorage.setItem(SK.cloudObjPrefix + pullKey, urlCid); } catch (e) {}
+            if (!cancelled) setCloudId(urlCid);
           }
-          setSyncStatus('synced');
-        }).catch(() => setSyncStatus('synced'));
+
+          if (!cancelled) setSyncStatus('syncing');
+          try {
+            const cloudData = await EduCloudSync.pull(pullKey);
+            if (!cancelled && cloudData) {
+              const cloudNotes = extractCloudNotes(cloudData);
+              if (cloudNotes) {
+                setNotes(prev => {
+                  const merged = { ...prev, ...cloudNotes };
+                  Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
+                  return merged;
+                });
+              }
+              if (cloudData.leitnerBoxes) {
+                setLeitnerBoxes(prev => {
+                  const m = {
+                    box1: Array.from(new Set([...prev.box1, ...(cloudData.leitnerBoxes.box1 || [])])),
+                    box2: Array.from(new Set([...prev.box2, ...(cloudData.leitnerBoxes.box2 || [])])),
+                    box3: Array.from(new Set([...prev.box3, ...(cloudData.leitnerBoxes.box3 || [])]))
+                  };
+                  try { localStorage.setItem(SK.leitnerBoxes, JSON.stringify(m)); } catch (e) {}
+                  return m;
+                });
+              }
+              if (cloudData.gamification) {
+                setGamification(prev => {
+                  const m = {
+                    ...prev,
+                    exp: Math.max(prev.exp || 0, cloudData.gamification.exp || 0),
+                    bestStreak: Math.max(prev.bestStreak || 0, cloudData.gamification.bestStreak || 0),
+                    totalAnswered: Math.max(prev.totalAnswered || 0, cloudData.gamification.totalAnswered || 0),
+                    totalCorrect: Math.max(prev.totalCorrect || 0, cloudData.gamification.totalCorrect || 0)
+                  };
+                  try { localStorage.setItem(SK.gamification, JSON.stringify(m)); } catch (e) {}
+                  return m;
+                });
+              }
+              if (cloudData.flagged) setFlagged(prev => ({ ...prev, ...cloudData.flagged }));
+              if (cloudData.userAnswers) {
+                setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
+                hydratePracticeStatesFromUserAnswers(cloudData.userAnswers);
+              }
+              if (Array.isArray(cloudData.userMnemonics)) {
+                setUserCustomMnemonics(prev => {
+                  const byId = new Map();
+                  [...prev, ...cloudData.userMnemonics].forEach(item => {
+                    if (item && item.id) byId.set(item.id, item);
+                  });
+                  const merged = Array.from(byId.values());
+                  try { localStorage.setItem(SK.userMnemonics, JSON.stringify(merged)); } catch (e) {}
+                  return merged;
+                });
+              }
+              if (cloudData.currentIndex !== undefined && cloudData.currentIndex !== null) {
+                const idxNum = Number(cloudData.currentIndex);
+                if (Number.isInteger(idxNum)) {
+                  setPracticeIndex(Math.max(0, Math.min(RAW_QUESTIONS.length - 1, idxNum)));
+                }
+              }
+              setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
+            }
+          } catch (e) {}
+          if (!cancelled) setSyncStatus('synced');
+        };
+        hydrateAll();
+        return () => { cancelled = true; };
       }, [currentUser?.id]);
 
       function resetAllStudentMemoryState() {
@@ -2731,6 +2626,7 @@
           clearTimeout(spacedAdvanceTimerRef.current);
           spacedAdvanceTimerRef.current = null;
         }
+        currentStreakRef.current = 0;
 
         Object.values(SK).forEach(k => {
           if (k !== SK.darkMode) {
@@ -2743,6 +2639,7 @@
         } catch (e) {}
 
         setSyncKey('');
+        setLastSyncedTime(null);
         setIsStudentPopoverOpen(false);
         setMode('practice');
         setSelectedChapter('all');
@@ -2763,6 +2660,9 @@
         setSelectedLeft(null);
         setShowHint({});
         setShowStudyExplanation({});
+        setShowAuditBeforeAnswer({});
+        setUserCustomMnemonics([]);
+        setPreviewImage(null);
 
         setExamRunning(false);
         setExamSubmitted(false);
@@ -2793,6 +2693,7 @@
         setIsLabRefOpen(false);
         setIsHandbookOpen(false);
         setIsTimerModalOpen(false);
+        setIsTimeoutModalOpen(false);
         setIsToolsMenuOpen(false);
         setIsNoteOpen(false);
 
@@ -2836,66 +2737,6 @@
         }
       };
 
-      // --- INDEXEDDB & CLOUD SYNC HYDRATION ---
-      useEffect(() => {
-        if (!currentUser) return;
-        EduNotesDB.getAll().then((localNotes) => {
-          if (localNotes && Object.keys(localNotes).length > 0) setNotes(localNotes);
-          const curKey = EduCloudSync.getSyncKey();
-          const urlCid = urlParams.get('cid');
-          if (urlCid) {
-            localStorage.setItem(SK.cloudObjPrefix + curKey, urlCid);
-            setCloudId(urlCid);
-          }
-          const urlSync = urlParams.get('sync');
-          const storedCid = urlCid || localStorage.getItem(SK.cloudObjPrefix + curKey);
-          if (urlSync || storedCid) {
-            setSyncStatus('syncing');
-            EduCloudSync.pull(curKey).then((cloudData) => {
-              if (cloudData) {
-                const cloudNotes = extractCloudNotes(cloudData);
-                if (cloudNotes) {
-                  setNotes(prev => {
-                    const merged = { ...prev, ...cloudNotes };
-                    Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
-                    return merged;
-                  });
-                }
-                if (cloudData.leitnerBoxes) {
-                  setLeitnerBoxes(prev => {
-                    const m = {
-                      box1: Array.from(new Set([...prev.box1, ...(cloudData.leitnerBoxes.box1 || [])])),
-                      box2: Array.from(new Set([...prev.box2, ...(cloudData.leitnerBoxes.box2 || [])])),
-                      box3: Array.from(new Set([...prev.box3, ...(cloudData.leitnerBoxes.box3 || [])]))
-                    };
-                    try { localStorage.setItem(SK.leitnerBoxes, JSON.stringify(m)); } catch (e) {}
-                    return m;
-                  });
-                }
-                if (cloudData.gamification) {
-                  setGamification(prev => {
-                    const m = {
-                      ...prev,
-                      exp: Math.max(prev.exp || 0, cloudData.gamification.exp || 0),
-                      bestStreak: Math.max(prev.bestStreak || 0, cloudData.gamification.bestStreak || 0)
-                    };
-                    try { localStorage.setItem(SK.gamification, JSON.stringify(m)); } catch (e) {}
-                    return m;
-                  });
-                }
-                if (cloudData.flagged) setFlagged(prev => ({ ...prev, ...cloudData.flagged }));
-                if (cloudData.userAnswers) {
-                  setUserAnswers(prev => ({ ...prev, ...cloudData.userAnswers }));
-                  hydratePracticeStatesFromUserAnswers(cloudData.userAnswers);
-                }
-                setLastSyncedTime(new Date().toLocaleTimeString('vi-VN'));
-              }
-              setSyncStatus('synced');
-            }).catch(() => setSyncStatus('synced'));
-          }
-        });
-      }, [currentUser?.id]);
-
       useEffect(() => {
         if (isSyncOpen) {
           const timer = setTimeout(() => {
@@ -2904,7 +2745,7 @@
               qrTarget.innerHTML = '';
               const isFile = window.location.protocol === 'file:';
               let base = (isFile && customWebUrl.trim()) ? customWebUrl.trim() : (window.location.origin + window.location.pathname);
-              if (isFile && !customWebUrl.trim()) base = 'https://duoc-lam-sang.tiiny.site';
+              if (isFile && !customWebUrl.trim()) base = 'https://duoc-lam-sang.vercel.app';
               const targetUrl = base + (base.includes('?') ? '&' : '?') + 'sync=' + encodeURIComponent(syncKey) + (cloudId ? '&cid=' + encodeURIComponent(cloudId) : '');
               try {
                 new window.QRCode(qrTarget, {
@@ -3006,7 +2847,7 @@
         setQuestionStatementsOrder({});
         setQuestionMatchingRightOrder({});
         setPracticeIndex(0);
-        setShuffleToast('↺ Đã khôi phục thứ tự chuẩn 1-376 và đáp án ban đầu!');
+        setShuffleToast(`↺ Đã khôi phục thứ tự chuẩn 1-${RAW_QUESTIONS.length} và đáp án ban đầu!`);
       };
 
       const handleShuffleAllOptions = () => {
@@ -3645,6 +3486,9 @@
         setPracticeIndex(0);
         setIsMatrixOpen(false);
         setShuffleToast('↺ Đã đặt lại toàn bộ tiến độ làm bài!');
+        if (currentUser && syncKey) {
+          EduCloudSync.push(buildSyncPayload({ userAnswers: {}, currentIndex: 0 }), syncKey);
+        }
       };
 
       const handleResetFilteredAnswers = (filterList, filterType) => {
@@ -3681,7 +3525,7 @@
           });
           examPool = shuffleArray(examPool);
           durationMin = 60;
-        } else if (scope === 'full376') {
+        } else if (scope === 'fullAll') {
           examPool = shuffleArray([...RAW_QUESTIONS]);
           durationMin = Math.max(60, examDurationMinutes || 180);
         } else {
@@ -3816,10 +3660,17 @@
         }, 1200);
       };
 
-      // Realtime Cloud Auto-Sync for Quiz Answers & Leitner Spaced Boxes
+      // Realtime Cloud Auto-Sync for Quiz Answers, Flags, Progress & Leitner Spaced Boxes
+      const hasHydratedRef = useRef(false);
       useEffect(() => {
-        if (!currentUser || !syncKey) return;
-        if (!userAnswers || Object.keys(userAnswers).length === 0) return;
+        if (!currentUser || !syncKey) {
+          hasHydratedRef.current = false;
+          return;
+        }
+        if (!hasHydratedRef.current) {
+          hasHydratedRef.current = true;
+          return;
+        }
         setSyncStatus('syncing');
         const autoSyncTimer = setTimeout(async () => {
           const ok = await EduCloudSync.push(buildSyncPayload(), syncKey);
@@ -3831,7 +3682,7 @@
           }
         }, 800);
         return () => clearTimeout(autoSyncTimer);
-      }, [userAnswers, leitnerBoxes, currentUser, syncKey]);
+      }, [userAnswers, leitnerBoxes, flagged, gamification, practiceIndex, userCustomMnemonics, currentUser, syncKey]);
 
       const handleUpdateNoteText = (qId, text) => {
         const updated = { ...(notes[qId] || {}), text, images: notes[qId]?.images || [], updatedAt: Date.now() };
@@ -4307,7 +4158,7 @@
 
                   {/* Student Popover Dropdown */}
                   {isStudentPopoverOpen && (
-                    <div className="absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl p-4 glass-surface shadow-2xl border border-black/10 dark:border-white/10 z-50 animate-in fade-in duration-150 backdrop-blur-xl">
+                    <div className="absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl p-4 glass-surface shadow-2xl border border-black/10 dark:border-white/10 z-50 animate-fadeIn backdrop-blur-xl">
                       {/* Identity header */}
                       <div className="flex items-center gap-3 pb-3 border-b border-black/[0.06] dark:border-white/[0.08]">
                         <div className="w-10 h-10 rounded-xl bg-gradient-to-b from-[#007AFF] to-[#0051a8] flex items-center justify-center text-white text-base font-bold shadow-md flex-shrink-0">
@@ -4333,7 +4184,7 @@
                         <div className="flex items-center justify-between">
                           <span className="text-slate-500 dark:text-slate-400">Tiến độ ôn thi:</span>
                           <span className="font-semibold text-slate-800 dark:text-slate-200 font-mono">
-                            {Object.keys(userAnswers).length}/376 câu
+                            {Object.keys(userAnswers).length}/{RAW_QUESTIONS.length} câu
                           </span>
                         </div>
                         <div className="flex items-center justify-between">
@@ -4466,7 +4317,7 @@
                         : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300 hover:bg-black/[0.08]'
                     }`}
                   >
-                    Toàn bộ (376)
+                    Toàn bộ ({RAW_QUESTIONS.length})
                   </button>
                   {CHAPTER_META.map(c => (
                     <button
@@ -4562,10 +4413,10 @@
                         <button
                           id="reset-order-btn"
                           onClick={handleResetOrder}
-                          title="Khôi phục thứ tự chuẩn 1-376 và đáp án ban đầu"
+                          title={`Khôi phục thứ tự chuẩn 1-${RAW_QUESTIONS.length} và đáp án ban đầu`}
                           className="px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] text-xs font-medium text-slate-600 dark:text-slate-300 apple-press"
                         >
-                          ↺ Chuẩn 1-376
+                          ↺ Chuẩn 1-{RAW_QUESTIONS.length}
                         </button>
                         <button
                           id="autoreveal-toggle-btn"
@@ -4642,7 +4493,7 @@
                         onClick={switchToPracticeMode}
                         className="px-6 py-3 rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-slate-700 dark:text-slate-200 font-semibold text-xs apple-press"
                       >
-                        🎯 Về Luyện Tập (376 Câu)
+                        🎯 Về Luyện Tập ({RAW_QUESTIONS.length} Câu)
                       </button>
                     </div>
                   ) : (
@@ -4698,17 +4549,17 @@
                   </button>
 
                   <button
-                    id="exam-scope-full376"
+                    id="exam-scope-fullall"
                     type="button"
-                    onClick={() => { SoundFX.tick(); setExamScope('full376'); setExamDurationMinutes(180); }}
+                    onClick={() => { SoundFX.tick(); setExamScope('fullAll'); setExamDurationMinutes(180); }}
                     className={`p-4 rounded-2xl border transition apple-press ${
-                      examScope === 'full376'
+                      examScope === 'fullAll'
                         ? 'bg-[#007AFF]/10 border-[#007AFF] text-[#007AFF] ring-2 ring-[#007AFF]/20'
                         : 'bg-black/[0.02] dark:bg-white/[0.04] border-black/[0.08] dark:border-white/[0.08]'
                     }`}
                   >
                     <strong className="block text-sm mb-1 text-slate-900 dark:text-white">📚 Thi Toàn Bộ Đề</strong>
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400 block">Toàn bộ 376 câu xáo trộn ngẫu nhiên</span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 block">Toàn bộ {RAW_QUESTIONS.length} câu xáo trộn ngẫu nhiên</span>
                   </button>
 
                   <button
@@ -4726,7 +4577,7 @@
                   </button>
                 </div>
 
-                {examScope === 'full376' && (
+                {examScope === 'fullAll' && (
                   <div className="max-w-md mx-auto mb-5 p-3 rounded-2xl bg-black/[0.03] dark:bg-white/[0.05] text-xs flex items-center justify-center gap-2 flex-wrap">
                     <span className="font-semibold text-slate-600 dark:text-slate-300">Thời gian thi toàn bộ đề:</span>
                     {[90, 120, 180, 240].map(m => (
@@ -5845,7 +5696,7 @@
                       <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.1]">Phím M</span>
                     </h3>
                     <p className="text-xs text-slate-500">
-                      {mode === 'exam' ? `Đề thi thử (${examQuestions.length} câu)` : `Ngân hàng 376 câu (6 bài)`} • BY KIETTRAN-D4A
+                      {mode === 'exam' ? `Đề thi thử (${examQuestions.length} câu)` : `Ngân hàng ${RAW_QUESTIONS.length} câu (${CHAPTER_META.length} bài)`} • BY KIETTRAN-D4A
                     </p>
                   </div>
                   <button
@@ -5863,7 +5714,7 @@
                       onClick={() => { SoundFX.tick(); setMatrixChapterFilter('all'); }}
                       className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap ${matrixChapterFilter === 'all' ? 'bg-slate-800 dark:bg-white text-white dark:text-slate-900' : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'}`}
                     >
-                      Tất cả (376)
+                      Tất cả ({RAW_QUESTIONS.length})
                     </button>
                     {CHAPTER_META.map(c => (
                       <button
@@ -5999,7 +5850,7 @@
                       type="number"
                       min="1"
                       max={mode === 'exam' ? examQuestions.length : RAW_QUESTIONS.length}
-                      placeholder={mode === 'exam' ? `1-${examQuestions.length}` : '1-376'}
+                      placeholder={mode === 'exam' ? `1-${examQuestions.length}` : `1-${RAW_QUESTIONS.length}`}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           const val = parseInt(e.target.value, 10);
@@ -6156,12 +6007,12 @@
                 {window.location.protocol === 'file:' && (
                   <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-xs space-y-2">
                     <strong>⚠️ Đang mở file cục bộ (file://):</strong>
-                    <p className="text-[11px] opacity-90">Để quét QR từ điện thoại, hãy host file qua tiiny.host/netlify drop rồi dán URL web vào ô dưới hoặc nhập Mã đồng bộ <strong>{syncKey}</strong> trên điện thoại.</p>
+                    <p className="text-[11px] opacity-90">Để quét QR từ điện thoại, hãy deploy lên Vercel rồi dán URL web vào ô dưới hoặc nhập Mã đồng bộ <strong>{syncKey}</strong> trên điện thoại.</p>
                     <input
                       type="text"
                       value={customWebUrl}
                       onChange={e => { setCustomWebUrl(e.target.value); localStorage.setItem(SK.customWebUrl, e.target.value.trim()); }}
-                      placeholder="https://duoc-lam-sang.tiiny.site"
+                      placeholder="https://duoc-lam-sang.vercel.app"
                       className="w-full p-2 rounded-xl bg-white dark:bg-black/50 border border-amber-500/30 text-xs"
                     />
                   </div>
@@ -6298,10 +6149,10 @@
           {/* STICKY FOOTER */}
           <footer className="border-t border-black/[0.04] dark:border-white/[0.06] py-5 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
             <p className="font-semibold tracking-tight">
-              Hệ thống ôn thi Dược Lâm Sàng • <span className="text-[#007AFF] font-bold">BY KIETTRAN-D4A</span> • Ngân hàng 376 câu hỏi (6 bài chuẩn PDF)
+              Hệ thống ôn thi Dược Lâm Sàng • <span className="text-[#007AFF] font-bold">BY KIETTRAN-D4A</span> • Ngân hàng {RAW_QUESTIONS.length} câu hỏi ({CHAPTER_META.length} bài chuẩn PDF)
             </p>
             <p className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
-              Phím tắt: <strong>1-4</strong> chọn đáp án | <strong>← →</strong> chuyển câu | <strong>D</strong> xáo đáp án | <strong>M</strong> ma trận | <strong>W</strong> xét nghiệm & ClCR | <strong>H</strong> sổ tay | <strong>F</strong> ghim | <strong>N</strong> ghi chú | <strong>R</strong> làm lại
+              Phím tắt: <strong>1-4</strong> chọn đáp án | <strong>← →</strong> chuyển câu | <strong>D</strong> xáo đáp án | <strong>M</strong> ma trận | <strong>W</strong> xét nghiệm & ClCR | <strong>H</strong> sổ tay | <strong>F</strong> ghim | <strong>N</strong> ghi chú | <strong>T</strong> hẹn giờ | <strong>R</strong> làm lại | <strong>Esc</strong> đóng
             </p>
           </footer>
 
