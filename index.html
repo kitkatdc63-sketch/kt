@@ -2555,7 +2555,7 @@
     })();
 
     // --- 9C. IPAD / STYLUS INFINITE PAPER & FOUNTAIN PEN COMPONENT ---
-    function StylusSketchPad({ questionId, initialDataUrl, initialVectors, onSaveSketch, onPreview }) {
+    function StylusSketchPad({ questionId, initialDataUrl, initialVectors, resetNonce = 0, onSaveSketch, onPreview }) {
       const containerRef = useRef(null);
       const canvasRef = useRef(null);
       const ctxRef = useRef(null);
@@ -2570,6 +2570,7 @@
       const undoStackRef = useRef([]);
       const redoStackRef = useRef([]);
       const loadedQIdRef = useRef(null);
+      const lastResetNonceRef = useRef(resetNonce);
       const lastSavedSigRef = useRef('');
       const lastPreviewUrlRef = useRef(initialDataUrl || '');
       const rafIdRef = useRef(null);
@@ -2578,6 +2579,8 @@
       // Pointer / Gesture / Palm Rejection state
       const activeTouchesRef = useRef(new Map());
       const nativeTouchRef = useRef({ active: false, mode: null, lastX: 0, lastY: 0, lastMidX: 0, lastMidY: 0, lastDist: 0, hadTwoFingers: false });
+      const pendingPanRef = useRef(null);
+      const pointerHandlersRef = useRef({ move: null, end: null });
       const drawingPointerIdRef = useRef(null);
       const drawingPointerTypeRef = useRef(null);
       const strokeStartTimeRef = useRef(0);
@@ -2661,8 +2664,12 @@
         try { localStorage.setItem('eduquiz_dls_infinite_pen_only', String(penOnly)); } catch (e) {}
       }, [penOnly]);
       useEffect(() => {
+        const changed = paperBgRef.current !== paperBg;
         paperBgRef.current = paperBg;
         try { localStorage.setItem('eduquiz_dls_infinite_paper_bg', paperBg); } catch (e) {}
+        if (changed && (strokesRef.current.length > 0 || legacyBgUrlRef.current)) {
+          previewDirtyRef.current = true;
+        }
         scheduleRender();
       }, [paperBg]);
       useEffect(() => { onSaveRef.current = onSaveSketch; }, [onSaveSketch]);
@@ -2850,8 +2857,10 @@
       // Load saved vector strokes or legacy raster sketch when switching question or cloud hydrating
       useEffect(() => {
         const qChanged = loadedQIdRef.current !== questionId;
+        const forcedReset = resetNonce !== lastResetNonceRef.current;
+        lastResetNonceRef.current = resetNonce;
         const incomingSig = computeDataSig(initialVectors, initialDataUrl);
-        if (!qChanged && incomingSig === lastSavedSigRef.current) return;
+        if (!qChanged && !forcedReset && incomingSig === lastSavedSigRef.current) return;
 
         loadedQIdRef.current = questionId;
         lastSavedSigRef.current = incomingSig;
@@ -2863,6 +2872,7 @@
         previewDirtyRef.current = false;
         pendingTargetCamRef.current = null;
         preTouchPanCamRef.current = null;
+        pendingPanRef.current = null;
         activeStrokeRef.current = null;
         drawingPointerIdRef.current = null;
         drawingPointerTypeRef.current = null;
@@ -2902,7 +2912,7 @@
           loadedLegacyUrl = initialDataUrl;
         }
 
-        if (qChanged || (loadedStrokes.length === 0 && !loadedLegacyUrl)) {
+        if (qChanged || forcedReset || (loadedStrokes.length === 0 && !loadedLegacyUrl)) {
           undoStackRef.current = [];
           redoStackRef.current = [];
           setUndoCount(0);
@@ -2930,7 +2940,7 @@
         }
 
         scheduleRender();
-      }, [questionId, initialVectors, initialDataUrl]);
+      }, [questionId, initialVectors, initialDataUrl, resetNonce]);
 
       const pushUndoSnapshot = () => {
         undoStackRef.current.push({
@@ -3245,10 +3255,37 @@
           return { direct, hasStylus };
         };
 
+        const isFlatPalmTouch = (t) => {
+          const rx = t.radiusX || 0;
+          const ry = t.radiusY || 0;
+          return (rx > 54 && ry > 42) || rx > 70 || ry > 70;
+        };
+
+        const startNativeSinglePan = (pt, now) => {
+          cancelCameraAnim();
+          panStateRef.current = null;
+          pendingPanRef.current = null;
+          if (!preTouchPanCamRef.current) {
+            preTouchPanCamRef.current = { ...cameraRef.current, t: now };
+          }
+          nativeTouchRef.current = {
+            active: true,
+            mode: 'pan',
+            lastX: pt.x,
+            lastY: pt.y,
+            lastMidX: 0,
+            lastMidY: 0,
+            lastDist: 0,
+            hadTwoFingers: false
+          };
+          setIsDraggingPan(true);
+        };
+
         const startNativePinch = (direct, now) => {
           abortOrCommitTouchStrokeForPinch(now);
           cancelCameraAnim();
           panStateRef.current = null;
+          pendingPanRef.current = null;
           if (!preTouchPanCamRef.current) {
             preTouchPanCamRef.current = { ...cameraRef.current, t: now };
           }
@@ -3279,6 +3316,7 @@
             lastPenContactTimeRef.current = now;
             setStylusDetected(true);
             maybeRollbackPalmDrift(now);
+            pendingPanRef.current = null;
             nativeTouchRef.current = { active: false, mode: null, lastX: 0, lastY: 0, lastMidX: 0, lastMidY: 0, lastDist: 0, hadTwoFingers: false };
             panStateRef.current = null;
             return;
@@ -3295,28 +3333,18 @@
 
           if (direct.length === 1) {
             const t = direct[0];
-            // Only ignore single-touch right after Apple Pencil lift or truly huge flat-palm heel (>52px radius)
-            if (now - lastPenUpTimeRef.current < 150) return;
-            if ((t.radiusX && t.radiusX > 52) || (t.radiusY && t.radiusY > 52)) return;
-
+            if (isFlatPalmTouch(t)) {
+              pendingPanRef.current = null;
+              return;
+            }
             if (penOnlyRef.current || toolRef.current === 'hand') {
-              cancelCameraAnim();
-              panStateRef.current = null;
-              if (!preTouchPanCamRef.current) {
-                preTouchPanCamRef.current = { ...cameraRef.current, t: now };
-              }
               const pt = getTouchLocalPt(t);
-              nativeTouchRef.current = {
-                active: true,
-                mode: 'pan',
-                lastX: pt.x,
-                lastY: pt.y,
-                lastMidX: 0,
-                lastMidY: 0,
-                lastDist: 0,
-                hadTwoFingers: false
-              };
-              setIsDraggingPan(true);
+              if (now - lastPenUpTimeRef.current < 140) {
+                // Defer briefly after Apple Pencil lift instead of permanently killing this drag
+                pendingPanRef.current = { id: t.identifier, startX: pt.x, startY: pt.y, t: now };
+                return;
+              }
+              startNativeSinglePan(pt, now);
             }
           }
         };
@@ -3335,6 +3363,16 @@
           if (!nt.active) {
             if (direct.length >= 2) {
               startNativePinch(direct, now);
+              return;
+            }
+            if (direct.length === 1 && pendingPanRef.current && (penOnlyRef.current || toolRef.current === 'hand') && (now - lastPenUpTimeRef.current >= 140)) {
+              const t = direct[0];
+              if (!isFlatPalmTouch(t)) {
+                const pt = getTouchLocalPt(t);
+                if (Math.hypot(pt.x - pendingPanRef.current.startX, pt.y - pendingPanRef.current.startY) >= 5) {
+                  startNativeSinglePan(pt, now);
+                }
+              }
             }
             return;
           }
@@ -3401,8 +3439,20 @@
             lastPenUpTimeRef.current = now;
             lastPenContactTimeRef.current = now;
           }
+          if (e.type === 'touchcancel' && drawingPointerTypeRef.current === 'pen' && drawingPointerIdRef.current !== null && (changedSplit.hasStylus || !e.touches || e.touches.length === 0)) {
+            // Recover cleanly if Safari WebKit cancels a stylus touch without firing pointercancel
+            drawingPointerIdRef.current = null;
+            drawingPointerTypeRef.current = null;
+            activeStrokeRef.current = null;
+            eraserStateRef.current = { active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] };
+            setHasInk(Boolean(strokesRef.current.length > 0 || legacyBgUrlRef.current));
+            scheduleRender();
+          }
 
           const { direct } = splitTouches(e.touches);
+          if (direct.length === 0) {
+            pendingPanRef.current = null;
+          }
           const nt = nativeTouchRef.current;
           if (nt.active) {
             if (direct.length >= 2) {
@@ -3514,10 +3564,16 @@
           spacePressedRef.current = false;
           pointerOverCanvasRef.current = false;
           panStateRef.current = null;
+          pendingPanRef.current = null;
+          drawingPointerIdRef.current = null;
+          drawingPointerTypeRef.current = null;
+          activeStrokeRef.current = null;
+          eraserStateRef.current = { active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] };
           nativeTouchRef.current = { active: false, mode: null, lastX: 0, lastY: 0, lastMidX: 0, lastMidY: 0, lastDist: 0, hadTwoFingers: false };
           preTouchPanCamRef.current = null;
           activeTouchesRef.current.clear();
           setIsDraggingPan(false);
+          scheduleRender();
         };
         window.addEventListener('keydown', onKeyDown);
         window.addEventListener('keyup', onKeyUp);
@@ -3720,13 +3776,16 @@
           if (nativeTouchRef.current.active) return;
           if (drawingPointerTypeRef.current === 'pen' && drawingPointerIdRef.current !== null) return;
           if (activeTouchesRef.current.size === 0) {
-            if (now - lastPenUpTimeRef.current < 150) return;
-            // Normal iPad fingertips report width ~40-65px; only reject massive flat-palm heel (>104px)
-            if ((e.width && e.width > 104) || (e.height && e.height > 104)) return;
+            if (now - lastPenUpTimeRef.current < 140) return;
+            // Match native flat-palm threshold (width/height ≈ 2 * radiusX/Y): allow fingertips & thumbs, reject flat palm heel
+            const pw = e.width || 0;
+            const ph = e.height || 0;
+            if ((pw > 108 && ph > 84) || pw > 140 || ph > 140) return;
           }
 
           e.preventDefault();
-          // Do NOT call setPointerCapture on touch pointers (breaks Safari WebKit multi-touch)
+          // Do NOT call setPointerCapture on touch pointers (breaks Safari WebKit multi-touch);
+          // window-level pointermove/pointerup/pointercancel listeners guarantee strokes & touches never stick outside canvas.
           activeTouchesRef.current.set(e.pointerId, screenPt);
 
           if (activeTouchesRef.current.size >= 2) {
@@ -3786,6 +3845,8 @@
           lastPenContactTimeRef.current = performance.now();
         }
         if (e.pointerType === 'touch' && nativeTouchRef.current.active) return;
+        if (drawingPointerIdRef.current === null && !panStateRef.current && activeTouchesRef.current.size === 0) return;
+        if (!canvasRef.current) return;
 
         const screenPt = getLocalScreenPt(e);
 
@@ -3872,9 +3933,11 @@
 
       const handlePointerEnd = (e) => {
         const isCancel = e.type === 'pointercancel';
+        const isLostCapture = e.type === 'lostpointercapture';
+        const isTrackedPen = drawingPointerTypeRef.current === 'pen' && drawingPointerIdRef.current === e.pointerId;
         try { canvasRef.current?.releasePointerCapture(e.pointerId); } catch (err) {}
 
-        if (e.pointerType === 'pen' || drawingPointerTypeRef.current === 'pen') {
+        if ((e.pointerType === 'pen' && !isLostCapture) || isTrackedPen) {
           const now = performance.now();
           lastPenUpTimeRef.current = now;
           lastPenContactTimeRef.current = now;
@@ -3886,7 +3949,7 @@
           if (!nativeTouchRef.current.active) {
             if (panStateRef.current && panStateRef.current.type === 'pinch') {
               if (activeTouchesRef.current.size < 2) {
-                if (!isCancel && activeTouchesRef.current.size === 1) {
+                if (!isCancel && !isLostCapture && activeTouchesRef.current.size === 1) {
                   const [remId, remPt] = Array.from(activeTouchesRef.current.entries())[0];
                   panStateRef.current = { type: 'single', pointerId: remId, lastX: remPt.x, lastY: remPt.y };
                 } else {
@@ -3932,7 +3995,9 @@
             scheduleRender();
             return;
           }
-          appendDrawingSample(e, true);
+          if (!isLostCapture && canvasRef.current) {
+            appendDrawingSample(e, true);
+          }
           const completed = activeStrokeRef.current;
           activeStrokeRef.current = null;
           pushUndoSnapshot();
@@ -3942,6 +4007,22 @@
           persistSketch();
         }
       };
+
+      pointerHandlersRef.current = { move: handlePointerMove, end: handlePointerEnd };
+
+      // Window-level pointer tracking so touch strokes/erasers/pans commit cleanly even when sliding over toolbars or outside canvas
+      useEffect(() => {
+        const onWinMove = (e) => pointerHandlersRef.current.move?.(e);
+        const onWinEnd = (e) => pointerHandlersRef.current.end?.(e);
+        window.addEventListener('pointermove', onWinMove);
+        window.addEventListener('pointerup', onWinEnd);
+        window.addEventListener('pointercancel', onWinEnd);
+        return () => {
+          window.removeEventListener('pointermove', onWinMove);
+          window.removeEventListener('pointerup', onWinEnd);
+          window.removeEventListener('pointercancel', onWinEnd);
+        };
+      }, []);
 
       const cursorClass = isDraggingPan
         ? 'cursor-grabbing'
@@ -3969,9 +4050,7 @@
               id="stylus-sketch-canvas"
               ref={canvasRef}
               onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerEnd}
-              onPointerCancel={handlePointerEnd}
+              onLostPointerCapture={handlePointerEnd}
               style={{ touchAction: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none', userSelect: 'none' }}
               className={`w-full h-full block ${cursorClass}`}
             />
@@ -3980,6 +4059,7 @@
             <div className="pointer-events-none absolute top-2.5 inset-x-2 flex justify-center z-10">
               <div
                 onPointerDown={(e) => e.stopPropagation()}
+                style={{ touchAction: 'pan-x' }}
                 className="pointer-events-auto max-w-full overflow-x-auto scrollbar-none flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-1 rounded-full bg-white/95 backdrop-blur-md border border-black/[0.09] shadow-[0_6px_22px_-4px_rgba(20,16,8,0.14)] text-slate-700"
               >
                 {/* Undo / Redo */}
@@ -4310,6 +4390,8 @@
 
       // Student Authentication & Identity State (Strictly verified via Supabase Auth session — no localStorage bypass)
       const [currentUser, setCurrentUser] = useState(null);
+      const currentUserRef = useRef(currentUser);
+      currentUserRef.current = currentUser;
       const [authChecking, setAuthChecking] = useState(true);
       const [isStudentPopoverOpen, setIsStudentPopoverOpen] = useState(false);
       const studentPopoverRef = useRef(null);
@@ -4456,6 +4538,19 @@
           (noteObj.sketchVectors && ((Array.isArray(noteObj.sketchVectors.strokes) && noteObj.sketchVectors.strokes.length > 0) || noteObj.sketchVectors.legacyBg))
         )
       );
+      const [noteResetNonce, setNoteResetNonce] = useState(0);
+      const mergeNotesByUpdatedAt = (baseObj, incomingObj) => {
+        const merged = { ...(baseObj || {}) };
+        if (!incomingObj || typeof incomingObj !== 'object') return merged;
+        Object.entries(incomingObj).forEach(([id, incNote]) => {
+          if (!incNote || typeof incNote !== 'object') return;
+          const prevNote = merged[id];
+          if (!prevNote || (incNote.updatedAt || 0) >= (prevNote.updatedAt || 0)) {
+            merged[id] = incNote;
+          }
+        });
+        return merged;
+      };
       const [previewImage, setPreviewImage] = useState(null);
       const [isSyncOpen, setIsSyncOpen] = useState(() => urlParams.get('sync_modal') === '1');
 
@@ -4763,21 +4858,25 @@
         sb.auth.getSession().then(({ data: { session } }) => {
           clearTimeout(safetyTimer);
           if (session && session.user) {
+            currentUserRef.current = session.user;
             setCurrentUser(session.user);
             setSyncKey(session.user.id);
             EduCloudSync.setSyncKey(session.user.id);
           } else {
+            currentUserRef.current = null;
             setCurrentUser(null);
           }
           setAuthChecking(false);
         }).catch(() => {
           clearTimeout(safetyTimer);
+          currentUserRef.current = null;
           setCurrentUser(null);
           setAuthChecking(false);
         });
 
         const { data: { subscription } } = sb.auth.onAuthStateChange((event, session) => {
           if (session && session.user) {
+            currentUserRef.current = session.user;
             setCurrentUser(session.user);
             setSyncKey(session.user.id);
             EduCloudSync.setSyncKey(session.user.id);
@@ -4844,7 +4943,7 @@
           email: currentUser.email
         } : null;
         return {
-          notes,
+          notes: notesRef.current,
           leitnerBoxes,
           gamification,
           flagged,
@@ -4865,13 +4964,8 @@
             const localNotes = await EduNotesDB.getAll();
             if (!cancelled && localNotes && Object.keys(localNotes).length > 0) {
               setNotes(prev => {
-                const merged = { ...prev };
-                Object.entries(localNotes).forEach(([id, idbNote]) => {
-                  const prevNote = prev[id];
-                  if (!prevNote || (idbNote?.updatedAt || 0) >= (prevNote?.updatedAt || 0)) {
-                    merged[id] = idbNote;
-                  }
-                });
+                const merged = mergeNotesByUpdatedAt(prev, localNotes);
+                notesRef.current = merged;
                 return merged;
               });
             }
@@ -4892,7 +4986,9 @@
               const cloudNotes = extractCloudNotes(cloudData);
               if (cloudNotes) {
                 setNotes(prev => {
-                  const merged = { ...prev, ...cloudNotes };
+                  const merged = mergeNotesByUpdatedAt(prev, cloudNotes);
+                  notesRef.current = merged;
+                  try { localStorage.setItem(SK.notes, JSON.stringify(merged)); } catch (e) {}
                   Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
                   return merged;
                 });
@@ -4953,6 +5049,8 @@
       }, [currentUser?.id]);
 
       function resetAllStudentMemoryState() {
+        currentUserRef.current = null;
+        notesRef.current = {};
         if (syncTimeoutRef.current) {
           clearTimeout(syncTimeoutRef.current);
           syncTimeoutRef.current = null;
@@ -5979,13 +6077,15 @@
 
       // --- NOTES & CLOUD SYNC HANDLERS ---
       const handleSaveAndSync = (updatedNotes) => {
+        if (!currentUserRef.current) return;
         notesRef.current = updatedNotes;
         setNotes(updatedNotes);
         try { localStorage.setItem(SK.notes, JSON.stringify(updatedNotes)); } catch (e) {}
-        if (!currentUser || !syncKey) return;
+        if (!syncKey) return;
         setSyncStatus('syncing');
         if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
         syncTimeoutRef.current = setTimeout(async () => {
+          if (!currentUserRef.current) return;
           const ok = await EduCloudSync.push(buildSyncPayload({ notes: notesRef.current }), syncKey);
           setSyncStatus('synced');
           if (ok) {
@@ -6021,6 +6121,7 @@
       }, [userAnswers, leitnerBoxes, flagged, gamification, practiceIndex, userCustomMnemonics, currentUser, syncKey]);
 
       const handleUpdateNoteText = (qId, text) => {
+        if (!currentUserRef.current) return;
         const curNotes = notesRef.current;
         const existing = curNotes[qId] || {};
         const updated = { ...existing, text, images: existing.images || [], updatedAt: Date.now() };
@@ -6036,6 +6137,7 @@
       };
 
       const handleUpdateNoteSketch = (qId, payload) => {
+        if (!currentUserRef.current) return;
         const curNotes = notesRef.current;
         const existing = curNotes[qId] || {};
         const isObj = payload && typeof payload === 'object';
@@ -6064,6 +6166,7 @@
       };
 
       const handlePasteImage = async (e, qId) => {
+        if (!currentUserRef.current) return;
         const items = (e.clipboardData || e.originalEvent?.clipboardData)?.items;
         if (!items) return;
         const imageBlobs = [];
@@ -6075,9 +6178,11 @@
         }
         if (imageBlobs.length === 0) return;
         e.preventDefault();
+        let failed = 0;
         for (let i = 0; i < imageBlobs.length; i++) {
           try {
             const compressed = await compressImage(imageBlobs[i], 1200, 0.82);
+            if (!currentUserRef.current) return;
             const curNotes = notesRef.current;
             const existing = curNotes[qId] || {};
             const curImages = [...(existing.images || []), compressed];
@@ -6085,27 +6190,46 @@
             EduNotesDB.set(qId, updated);
             handleSaveAndSync({ ...curNotes, [qId]: updated });
             SoundFX.blip();
-          } catch (err) {}
+          } catch (err) {
+            failed++;
+          }
+        }
+        if (failed > 0) {
+          setShuffleToast('⚠️ Không thể đọc ảnh vừa dán (định dạng không hỗ trợ).');
         }
       };
 
       const handleUploadImageFile = async (e, qId) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
+        if (!currentUserRef.current) return;
+        const files = e.target.files ? Array.from(e.target.files) : [];
+        if (files.length === 0) return;
+        let failed = 0;
         try {
-          const compressed = await compressImage(file, 1200, 0.82);
-          const curNotes = notesRef.current;
-          const existing = curNotes[qId] || {};
-          const curImages = [...(existing.images || []), compressed];
-          const updated = { ...existing, text: existing.text || '', images: curImages, updatedAt: Date.now() };
-          EduNotesDB.set(qId, updated);
-          handleSaveAndSync({ ...curNotes, [qId]: updated });
-          SoundFX.blip();
+          for (let i = 0; i < files.length; i++) {
+            try {
+              const compressed = await compressImage(files[i], 1200, 0.82);
+              if (!currentUserRef.current) return;
+              const curNotes = notesRef.current;
+              const existing = curNotes[qId] || {};
+              const curImages = [...(existing.images || []), compressed];
+              const updated = { ...existing, text: existing.text || '', images: curImages, updatedAt: Date.now() };
+              EduNotesDB.set(qId, updated);
+              handleSaveAndSync({ ...curNotes, [qId]: updated });
+              SoundFX.blip();
+            } catch (err) {
+              failed++;
+            }
+          }
+        } finally {
           e.target.value = '';
-        } catch (err) {}
+        }
+        if (failed > 0) {
+          setShuffleToast('⚠️ Có ảnh không đọc được (chỉ hỗ trợ JPG/PNG/WebP).');
+        }
       };
 
       const handleDeleteImage = (qId, imgIdx) => {
+        if (!currentUserRef.current) return;
         const curNotes = notesRef.current;
         if (!curNotes[qId]?.images) return;
         const curImages = [...curNotes[qId].images];
@@ -6123,10 +6247,12 @@
       };
 
       const handleDeleteNote = (qId) => {
+        if (!currentUserRef.current) return;
         if (!window.confirm('Bạn có chắc muốn xóa ghi chú và ảnh của câu này không?')) return;
         EduNotesDB.delete(qId);
         const all = { ...notesRef.current };
         delete all[qId];
+        setNoteResetNonce(n => n + 1);
         handleSaveAndSync(all);
       };
 
@@ -6142,7 +6268,9 @@
           const cloudNotes = extractCloudNotes(cloudData);
           if (cloudNotes) {
             setNotes(prev => {
-              const merged = { ...prev, ...cloudNotes };
+              const merged = mergeNotesByUpdatedAt(prev, cloudNotes);
+              notesRef.current = merged;
+              try { localStorage.setItem(SK.notes, JSON.stringify(merged)); } catch (e) {}
               Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
               return merged;
             });
@@ -6194,7 +6322,7 @@
           exportedAt: new Date().toISOString(),
           syncKey,
           cloudId,
-          notes,
+          notes: notesRef.current,
           leitnerBoxes,
           gamification,
           flagged,
@@ -6217,8 +6345,7 @@
           try {
             const parsed = JSON.parse(ev.target.result);
             if (parsed.notes) {
-              const merged = { ...notes, ...parsed.notes };
-              setNotes(merged);
+              const merged = mergeNotesByUpdatedAt(notesRef.current, parsed.notes);
               Object.entries(merged).forEach(([id, n]) => EduNotesDB.set(id, n));
               handleSaveAndSync(merged);
             }
@@ -6471,6 +6598,7 @@
         return (
           <AuthScreen
             onAuthSuccess={(user) => {
+              currentUserRef.current = user;
               setCurrentUser(user);
               setSyncKey(user.id);
               EduCloudSync.setSyncKey(user.id);
@@ -7331,6 +7459,7 @@
                         questionId={currentQ.id}
                         initialDataUrl={notes[currentQ.id]?.sketch || ''}
                         initialVectors={notes[currentQ.id]?.sketchVectors || null}
+                        resetNonce={noteResetNonce}
                         onSaveSketch={(payload) => handleUpdateNoteSketch(currentQ.id, payload)}
                         onPreview={(src) => setPreviewImage(src)}
                       />
@@ -7401,7 +7530,7 @@
                             >
                               📎 Thêm ảnh từ máy
                             </button>
-                            <input type="file" ref={fileInputRef} accept="image/*" onChange={(e) => handleUploadImageFile(e, currentQ.id)} className="hidden" />
+                            <input type="file" ref={fileInputRef} accept="image/*" multiple onChange={(e) => handleUploadImageFile(e, currentQ.id)} className="hidden" />
                           </>
                         )}
                       </div>
