@@ -699,36 +699,46 @@
         }
       },
       async set(qId, noteData) {
+        const keyStr = String(qId);
+        const keyNum = Number(qId);
         try {
           const db = await this.init();
           if (!db) {
             const current = JSON.parse(localStorage.getItem(SK.notes) || '{}');
-            current[qId] = noteData;
+            current[keyStr] = noteData;
             localStorage.setItem(SK.notes, JSON.stringify(current));
             return;
           }
           return new Promise((resolve) => {
             const tx = db.transaction(this.storeName, 'readwrite');
             const store = tx.objectStore(this.storeName);
-            store.put({ id: qId, data: noteData, updatedAt: Date.now() });
+            if (Number.isFinite(keyNum) && keyNum !== keyStr) {
+              try { store.delete(keyNum); } catch (err) {}
+            }
+            store.put({ id: keyStr, data: noteData, updatedAt: Date.now() });
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => resolve(false);
           });
         } catch (e) {}
       },
       async delete(qId) {
+        const keyStr = String(qId);
+        const keyNum = Number(qId);
         try {
           const db = await this.init();
           if (!db) {
             const current = JSON.parse(localStorage.getItem(SK.notes) || '{}');
-            delete current[qId];
+            delete current[keyStr];
             localStorage.setItem(SK.notes, JSON.stringify(current));
             return;
           }
           return new Promise((resolve) => {
             const tx = db.transaction(this.storeName, 'readwrite');
             const store = tx.objectStore(this.storeName);
-            store.delete(qId);
+            store.delete(keyStr);
+            if (Number.isFinite(keyNum)) {
+              try { store.delete(keyNum); } catch (err) {}
+            }
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => resolve(false);
           });
@@ -2031,6 +2041,16 @@
       const NIB_COS = Math.cos(NIB_ANGLE);
       const LEGACY_RECT = { x: 0, y: 0, w: 960, h: 544 };
 
+      function getLegacyRect(img) {
+        if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          const nw = img.naturalWidth;
+          const nh = img.naturalHeight;
+          const scale = Math.min(1, LEGACY_RECT.w / nw, LEGACY_RECT.h / nh);
+          return { x: 0, y: 0, w: Math.round(nw * scale), h: Math.round(nh * scale) };
+        }
+        return LEGACY_RECT;
+      }
+
       const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
       const round1 = (v) => Math.round(v * 10) / 10;
       const round2 = (v) => Math.round(v * 100) / 100;
@@ -2073,18 +2093,43 @@
         }
 
         // Deduplicate ultra-close points so tangents never degenerate
-        const P = [];
+        const dedup = [];
         for (let i = 0; i < rawCount; i++) {
           const x = pts[i * 3], y = pts[i * 3 + 1], p = pts[i * 3 + 2];
-          if (P.length === 0) {
-            P.push({ x, y, p });
+          if (dedup.length === 0) {
+            dedup.push({ x, y, p });
           } else {
-            const prev = P[P.length - 1];
+            const prev = dedup[dedup.length - 1];
             const dx = x - prev.x, dy = y - prev.y;
             if (dx * dx + dy * dy >= 0.04) {
-              P.push({ x, y, p });
+              dedup.push({ x, y, p });
             }
           }
+        }
+
+        // Subdivide sparse segments (fixes fast 2-3 point Vietnamese accents collapsing to hairlines)
+        const maxSegStep = Math.max(3.2, size * 1.05);
+        const P = [];
+        for (let i = 0; i < dedup.length; i++) {
+          const curr = dedup[i];
+          if (i === 0) {
+            P.push(curr);
+            continue;
+          }
+          const prev = dedup[i - 1];
+          const segDist = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+          if (segDist > maxSegStep) {
+            const steps = Math.min(24, Math.ceil(segDist / maxSegStep));
+            for (let k = 1; k < steps; k++) {
+              const t = k / steps;
+              P.push({
+                x: prev.x + (curr.x - prev.x) * t,
+                y: prev.y + (curr.y - prev.y) * t,
+                p: prev.p + (curr.p - prev.p) * t
+              });
+            }
+          }
+          P.push(curr);
         }
 
         const n = P.length;
@@ -2115,30 +2160,36 @@
           return { kind: 'dot', x: ax, y: ay, rx: rr, ry: rr, rot: 0 };
         }
 
-        // Compute smoothed unit tangents
+        // Compute smoothed unit tangents (with sharp-cusp safeguard so cursive turns never bowtie)
         const tx = new Float64Array(n);
         const ty = new Float64Array(n);
         for (let i = 0; i < n; i++) {
-          let ux = 0, uy = 0;
+          let u1x = 0, u1y = 0, hasPrev = false;
+          let u2x = 0, u2y = 0, hasNext = false;
           if (i > 0) {
             const dx = P[i].x - P[i - 1].x, dy = P[i].y - P[i - 1].y;
             const d = Math.hypot(dx, dy) || 1;
-            ux += dx / d; uy += dy / d;
+            u1x = dx / d; u1y = dy / d;
+            hasPrev = true;
           }
           if (i < n - 1) {
             const dx = P[i + 1].x - P[i].x, dy = P[i + 1].y - P[i].y;
             const d = Math.hypot(dx, dy) || 1;
-            ux += dx / d; uy += dy / d;
+            u2x = dx / d; u2y = dy / d;
+            hasNext = true;
           }
-          const len = Math.hypot(ux, uy);
-          if (len < 1e-4) {
-            const refIdx = i < n - 1 ? i + 1 : i - 1;
-            const dx = (i < n - 1 ? P[refIdx].x - P[i].x : P[i].x - P[refIdx].x);
-            const dy = (i < n - 1 ? P[refIdx].y - P[i].y : P[i].y - P[refIdx].y);
-            const d = Math.hypot(dx, dy) || 1;
-            tx[i] = dx / d; ty[i] = dy / d;
+          if (hasPrev && hasNext && (u1x * u2x + u1y * u2y) < -0.55) {
+            // Sharp reversal cusp: follow outgoing segment cleanly instead of cancelling to zero
+            tx[i] = u2x; ty[i] = u2y;
           } else {
-            tx[i] = ux / len; ty[i] = uy / len;
+            const ux = u1x + u2x, uy = u1y + u2y;
+            const len = Math.hypot(ux, uy);
+            if (len < 1e-4) {
+              tx[i] = hasNext ? u2x : u1x;
+              ty[i] = hasNext ? u2y : u1y;
+            } else {
+              tx[i] = ux / len; ty[i] = uy / len;
+            }
           }
         }
 
@@ -2284,7 +2335,7 @@
           const majorStep = 96;
 
           // Minor subtle cream-taupe square grid (matches uploaded video)
-          const minorAlpha = clamp((zoom - 0.35) / 0.35, 0, 1) * 0.24;
+          const minorAlpha = clamp((zoom - 0.35) / 0.35, 0, 1) * 0.17;
           if (minorAlpha > 0.02) {
             ctx.strokeStyle = `rgba(176, 166, 144, ${minorAlpha.toFixed(3)})`;
             ctx.lineWidth = 1;
@@ -2307,7 +2358,7 @@
           }
 
           // Major grid lines every 4 squares (96 world units)
-          ctx.strokeStyle = 'rgba(156, 146, 122, 0.38)';
+          ctx.strokeStyle = 'rgba(156, 146, 122, 0.29)';
           ctx.lineWidth = 1;
           ctx.beginPath();
           const startMX = Math.floor(worldLeft / majorStep) * majorStep;
@@ -2404,14 +2455,15 @@
         return false;
       }
 
-      function getContentBounds(strokes, hasLegacyBg) {
+      function getContentBounds(strokes, hasLegacyBg, legacyImg = null) {
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
         let found = false;
         if (hasLegacyBg) {
-          minX = LEGACY_RECT.x;
-          minY = LEGACY_RECT.y;
-          maxX = LEGACY_RECT.x + LEGACY_RECT.w;
-          maxY = LEGACY_RECT.y + LEGACY_RECT.h;
+          const r = getLegacyRect(legacyImg);
+          minX = r.x;
+          minY = r.y;
+          maxX = r.x + r.w;
+          maxY = r.y + r.h;
           found = true;
         }
         for (let i = 0; i < strokes.length; i++) {
@@ -2437,12 +2489,14 @@
       }
 
       function renderPreviewPng(strokes, legacyImg, paperBg) {
-        const bounds = getContentBounds(strokes, Boolean(legacyImg));
+        const legacyReady = Boolean(legacyImg && legacyImg.complete && legacyImg.naturalWidth > 0);
+        if (strokes.length === 0 && !legacyReady) return '';
+        const bounds = getContentBounds(strokes, legacyReady, legacyImg);
         if (!bounds) return '';
         const pad = 44;
         const worldW = Math.max(260, (bounds.maxX - bounds.minX) + pad * 2);
         const worldH = Math.max(150, (bounds.maxY - bounds.minY) + pad * 2);
-        const scale = clamp(Math.min(1200 / worldW, 900 / worldH), 0.5, 2.0);
+        const scale = clamp(Math.min(960 / worldW, 680 / worldH), 0.5, 1.8);
         const outW = Math.max(240, Math.round(worldW * scale));
         const outH = Math.max(140, Math.round(worldH * scale));
 
@@ -2462,8 +2516,9 @@
         ctx.translate(cam.x, cam.y);
         ctx.scale(cam.zoom, cam.zoom);
 
-        if (legacyImg && legacyImg.complete && legacyImg.naturalWidth > 0) {
-          ctx.drawImage(legacyImg, LEGACY_RECT.x, LEGACY_RECT.y, LEGACY_RECT.w, LEGACY_RECT.h);
+        if (legacyReady) {
+          const r = getLegacyRect(legacyImg);
+          ctx.drawImage(legacyImg, r.x, r.y, r.w, r.h);
         }
         for (let i = 0; i < strokes.length; i++) {
           if (strokes[i].tool === 'highlighter') drawStroke(ctx, strokes[i], false);
@@ -2482,6 +2537,7 @@
 
       return {
         LEGACY_RECT,
+        getLegacyRect,
         clamp,
         round1,
         round2,
@@ -2527,6 +2583,16 @@
       const lastSampleTimeRef = useRef(0);
       const lastPressureRef = useRef(0.5);
       const lastPenUpTimeRef = useRef(0);
+      const lastPenActivityTimeRef = useRef(0);
+      const lastStylusTouchTimeRef = useRef(0);
+      const lastPalmTouchTimeRef = useRef(0);
+      const preTouchPanCamRef = useRef(null);
+      const pendingTargetCamRef = useRef(null);
+      const pointerOverCanvasRef = useRef(false);
+      const cameraSaveTimerRef = useRef(null);
+      const cameraDirtyRef = useRef(false);
+      const previewTimerRef = useRef(null);
+      const previewDirtyRef = useRef(false);
       const panStateRef = useRef(null); // { type: 'single', pointerId, lastX, lastY } | { type: 'pinch', lastMidX, lastMidY, lastDist }
       const eraserStateRef = useRef({ active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] });
       const spacePressedRef = useRef(false);
@@ -2602,9 +2668,14 @@
       const computeDataSig = (vecs, dataUrl) => {
         if (vecs && typeof vecs === 'object') {
           const arr = Array.isArray(vecs.strokes) ? vecs.strokes : [];
+          let totalPts = 0;
+          for (let i = 0; i < arr.length; i++) totalPts += (arr[i]?.pts?.length || 0);
+          const first = arr[0];
           const last = arr[arr.length - 1];
-          const lastSig = last ? `${last.id}:${last.pts?.length || 0}` : '';
-          return `v:${arr.length}:${lastSig}:${vecs.legacyBg ? vecs.legacyBg.length : 0}`;
+          const cam = vecs.camera
+            ? `${InfiniteInkEngine.round1(vecs.camera.x || 0)},${InfiniteInkEngine.round1(vecs.camera.y || 0)},${InfiniteInkEngine.round2(vecs.camera.zoom || 1)}`
+            : '';
+          return `v:${arr.length}:${totalPts}:${first?.id || ''}:${last?.id || ''}:${vecs.legacyBg ? vecs.legacyBg.length : 0}:${cam}`;
         }
         return `r:${dataUrl ? dataUrl.length : 0}`;
       };
@@ -2637,7 +2708,7 @@
         // Legacy raster PNG sketch layer (if upgrading pre-existing question sketch)
         const legImg = legacyImgRef.current;
         if (legImg && legImg.complete && legImg.naturalWidth > 0) {
-          const r = InfiniteInkEngine.LEGACY_RECT;
+          const r = InfiniteInkEngine.getLegacyRect(legImg);
           ctx.drawImage(legImg, r.x, r.y, r.w, r.h);
         }
 
@@ -2742,6 +2813,26 @@
             window.cancelAnimationFrame(animRafRef.current);
             animRafRef.current = null;
           }
+          if (cameraSaveTimerRef.current) {
+            clearTimeout(cameraSaveTimerRef.current);
+            cameraSaveTimerRef.current = null;
+          }
+          if (previewTimerRef.current) {
+            clearTimeout(previewTimerRef.current);
+            previewTimerRef.current = null;
+          }
+          // Flush pending camera or debounced preview on tab switch / unmount so view & preview never regress
+          if (pendingTargetCamRef.current) {
+            cameraRef.current = { ...pendingTargetCamRef.current };
+            pendingTargetCamRef.current = null;
+            cameraDirtyRef.current = true;
+          }
+          if ((cameraDirtyRef.current || previewDirtyRef.current) && (strokesRef.current.length > 0 || legacyBgUrlRef.current)) {
+            const needPreview = previewDirtyRef.current;
+            cameraDirtyRef.current = false;
+            previewDirtyRef.current = false;
+            persistSketch({ skipPreview: !needPreview, immediatePreview: needPreview });
+          }
         };
       }, []);
 
@@ -2759,7 +2850,13 @@
         loadedQIdRef.current = questionId;
         lastSavedSigRef.current = incomingSig;
 
-        // Cancel any in-progress gesture cleanly
+        // Cancel any in-progress gesture or pending timers cleanly
+        if (cameraSaveTimerRef.current) { clearTimeout(cameraSaveTimerRef.current); cameraSaveTimerRef.current = null; }
+        if (previewTimerRef.current) { clearTimeout(previewTimerRef.current); previewTimerRef.current = null; }
+        cameraDirtyRef.current = false;
+        previewDirtyRef.current = false;
+        pendingTargetCamRef.current = null;
+        preTouchPanCamRef.current = null;
         activeStrokeRef.current = null;
         drawingPointerIdRef.current = null;
         drawingPointerTypeRef.current = null;
@@ -2839,7 +2936,8 @@
         setRedoCount(0);
       };
 
-      const persistSketch = () => {
+      const persistSketch = (opts = {}) => {
+        const { skipPreview = false, immediatePreview = false } = opts;
         const strokes = strokesRef.current;
         const legUrl = legacyBgUrlRef.current;
         const hasAny = strokes.length > 0 || Boolean(legUrl);
@@ -2847,6 +2945,10 @@
         setHasInk(hasAny);
 
         if (!hasAny) {
+          if (previewTimerRef.current) { clearTimeout(previewTimerRef.current); previewTimerRef.current = null; }
+          if (cameraSaveTimerRef.current) { clearTimeout(cameraSaveTimerRef.current); cameraSaveTimerRef.current = null; }
+          cameraDirtyRef.current = false;
+          previewDirtyRef.current = false;
           lastPreviewUrlRef.current = '';
           lastSavedSigRef.current = computeDataSig(null, '');
           onSaveRef.current({ sketch: '', sketchVectors: null });
@@ -2866,13 +2968,44 @@
         };
         if (legUrl) vecPayload.legacyBg = legUrl;
 
-        const previewPng = InfiniteInkEngine.renderPreviewPng(strokes, legacyImgRef.current, paperBgRef.current);
-        lastPreviewUrlRef.current = previewPng || legUrl || '';
-        lastSavedSigRef.current = computeDataSig(vecPayload, lastPreviewUrlRef.current);
+        let nextPreview = lastPreviewUrlRef.current;
+        if (!skipPreview) {
+          const shouldDeferPreview = !immediatePreview && strokes.length > 25 && Boolean(lastPreviewUrlRef.current);
+          if (shouldDeferPreview) {
+            previewDirtyRef.current = true;
+            if (previewTimerRef.current) clearTimeout(previewTimerRef.current);
+            previewTimerRef.current = setTimeout(() => {
+              previewTimerRef.current = null;
+              if (!previewDirtyRef.current) return;
+              previewDirtyRef.current = false;
+              persistSketch({ immediatePreview: true });
+            }, 180);
+          } else {
+            if (previewTimerRef.current) { clearTimeout(previewTimerRef.current); previewTimerRef.current = null; }
+            previewDirtyRef.current = false;
+            const rendered = InfiniteInkEngine.renderPreviewPng(strokes, legacyImgRef.current, paperBgRef.current);
+            nextPreview = rendered || legUrl || lastPreviewUrlRef.current || '';
+            lastPreviewUrlRef.current = nextPreview;
+          }
+        }
+
+        cameraDirtyRef.current = false;
+        lastSavedSigRef.current = computeDataSig(vecPayload, nextPreview);
         onSaveRef.current({
-          sketch: lastPreviewUrlRef.current,
+          sketch: nextPreview,
           sketchVectors: vecPayload
         });
+      };
+
+      const scheduleCameraSave = () => {
+        if (strokesRef.current.length === 0 && !legacyBgUrlRef.current) return;
+        cameraDirtyRef.current = true;
+        if (cameraSaveTimerRef.current) clearTimeout(cameraSaveTimerRef.current);
+        cameraSaveTimerRef.current = setTimeout(() => {
+          cameraSaveTimerRef.current = null;
+          if (!cameraDirtyRef.current) return;
+          persistSketch({ skipPreview: true });
+        }, 350);
       };
 
       const animateCameraTo = (targetCam) => {
@@ -2886,6 +3019,7 @@
           y: targetCam.y,
           zoom: InfiniteInkEngine.clamp(targetCam.zoom, 0.4, 3.0)
         };
+        pendingTargetCamRef.current = end;
         const t0 = performance.now();
         const DUR = 180;
         const step = (now) => {
@@ -2902,6 +3036,8 @@
             animRafRef.current = window.requestAnimationFrame(step);
           } else {
             animRafRef.current = null;
+            pendingTargetCamRef.current = null;
+            scheduleCameraSave();
           }
         };
         animRafRef.current = window.requestAnimationFrame(step);
@@ -2920,6 +3056,7 @@
         };
         setZoomPct(Math.round(nextZoom * 100));
         scheduleRender();
+        scheduleCameraSave();
       };
 
       const handleZoomStep = (deltaFactor) => {
@@ -2945,7 +3082,7 @@
 
       const handleRecenter = () => {
         const { w, h } = viewportRef.current;
-        const bounds = InfiniteInkEngine.getContentBounds(strokesRef.current, Boolean(legacyBgUrlRef.current));
+        const bounds = InfiniteInkEngine.getContentBounds(strokesRef.current, Boolean(legacyBgUrlRef.current), legacyImgRef.current);
         SoundFX.tick();
         if (!bounds) {
           animateCameraTo({ x: 0, y: 0, zoom: 1.0 });
@@ -2970,28 +3107,44 @@
         });
       };
 
+      const restoreSnapshot = (snap) => {
+        strokesRef.current = snap.strokes;
+        legacyBgUrlRef.current = snap.legacyBg || '';
+        let waitingLegacyLoad = false;
+        if (!legacyBgUrlRef.current) {
+          legacyImgRef.current = null;
+        } else if (!legacyImgRef.current || legacyImgRef.current.src !== legacyBgUrlRef.current) {
+          const restoredUrl = legacyBgUrlRef.current;
+          const img = new Image();
+          img.onload = () => {
+            if (legacyBgUrlRef.current !== restoredUrl) return;
+            legacyImgRef.current = img;
+            scheduleRender();
+            persistSketch({ immediatePreview: true });
+          };
+          img.src = restoredUrl;
+          legacyImgRef.current = img;
+          waitingLegacyLoad = !(img.complete && img.naturalWidth > 0);
+        }
+        setUndoCount(undoStackRef.current.length);
+        setRedoCount(redoStackRef.current.length);
+        SoundFX.tick();
+        scheduleRender();
+        if (waitingLegacyLoad && strokesRef.current.length === 0) {
+          lastPreviewUrlRef.current = legacyBgUrlRef.current;
+          persistSketch({ skipPreview: true });
+        } else {
+          persistSketch({ immediatePreview: true });
+        }
+      };
+
       const handleUndo = () => {
         if (undoStackRef.current.length === 0) return;
         redoStackRef.current.push({
           strokes: strokesRef.current.slice(),
           legacyBg: legacyBgUrlRef.current
         });
-        const prev = undoStackRef.current.pop();
-        strokesRef.current = prev.strokes;
-        legacyBgUrlRef.current = prev.legacyBg || '';
-        if (!legacyBgUrlRef.current) {
-          legacyImgRef.current = null;
-        } else if (!legacyImgRef.current || legacyImgRef.current.src !== legacyBgUrlRef.current) {
-          const img = new Image();
-          img.onload = () => scheduleRender();
-          img.src = legacyBgUrlRef.current;
-          legacyImgRef.current = img;
-        }
-        setUndoCount(undoStackRef.current.length);
-        setRedoCount(redoStackRef.current.length);
-        SoundFX.tick();
-        scheduleRender();
-        persistSketch();
+        restoreSnapshot(undoStackRef.current.pop());
       };
 
       const handleRedo = () => {
@@ -3000,22 +3153,7 @@
           strokes: strokesRef.current.slice(),
           legacyBg: legacyBgUrlRef.current
         });
-        const next = redoStackRef.current.pop();
-        strokesRef.current = next.strokes;
-        legacyBgUrlRef.current = next.legacyBg || '';
-        if (!legacyBgUrlRef.current) {
-          legacyImgRef.current = null;
-        } else if (!legacyImgRef.current || legacyImgRef.current.src !== legacyBgUrlRef.current) {
-          const img = new Image();
-          img.onload = () => scheduleRender();
-          img.src = legacyBgUrlRef.current;
-          legacyImgRef.current = img;
-        }
-        setUndoCount(undoStackRef.current.length);
-        setRedoCount(redoStackRef.current.length);
-        SoundFX.tick();
-        scheduleRender();
-        persistSketch();
+        restoreSnapshot(redoStackRef.current.pop());
       };
 
       const handleClear = () => {
@@ -3027,14 +3165,31 @@
         legacyImgRef.current = null;
         SoundFX.tick();
         scheduleRender();
-        persistSketch();
+        persistSketch({ immediatePreview: true });
       };
 
-      // Prevent Safari page scroll / browser pinch-zoom inside the infinite canvas + handle Ctrl/trackpad zoom
+      // Prevent Safari page scroll / browser pinch-zoom inside the infinite canvas + Safari touchType:'stylus' & palm radius + Ctrl/trackpad zoom
       useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
-        const preventTouch = (e) => { e.preventDefault(); };
+        const onNativeTouchStart = (e) => {
+          e.preventDefault();
+          const now = performance.now();
+          const changed = e.changedTouches || e.touches;
+          if (changed) {
+            for (let i = 0; i < changed.length; i++) {
+              const t = changed[i];
+              if (t && t.touchType === 'stylus') {
+                lastStylusTouchTimeRef.current = now;
+                lastPenActivityTimeRef.current = now;
+                setStylusDetected(true);
+              } else if (t && ((t.radiusX && t.radiusX > 22) || (t.radiusY && t.radiusY > 22))) {
+                lastPalmTouchTimeRef.current = now;
+              }
+            }
+          }
+        };
+        const preventTouchMove = (e) => { e.preventDefault(); };
         const preventGesture = (e) => { e.preventDefault(); };
         const handleWheel = (e) => {
           if (e.ctrlKey || e.metaKey) {
@@ -3052,30 +3207,34 @@
               y: cameraRef.current.y - e.deltaY
             };
             scheduleRender();
+            scheduleCameraSave();
           }
         };
-        canvas.addEventListener('touchstart', preventTouch, { passive: false });
-        canvas.addEventListener('touchmove', preventTouch, { passive: false });
+        canvas.addEventListener('touchstart', onNativeTouchStart, { passive: false });
+        canvas.addEventListener('touchmove', preventTouchMove, { passive: false });
         canvas.addEventListener('gesturestart', preventGesture, { passive: false });
         canvas.addEventListener('gesturechange', preventGesture, { passive: false });
         canvas.addEventListener('wheel', handleWheel, { passive: false });
         return () => {
-          canvas.removeEventListener('touchstart', preventTouch);
-          canvas.removeEventListener('touchmove', preventTouch);
+          canvas.removeEventListener('touchstart', onNativeTouchStart);
+          canvas.removeEventListener('touchmove', preventTouchMove);
           canvas.removeEventListener('gesturestart', preventGesture);
           canvas.removeEventListener('gesturechange', preventGesture);
           canvas.removeEventListener('wheel', handleWheel);
         };
       }, []);
 
-      // Safe Undo/Redo (Ctrl/Cmd+Z) & Space-to-pan on desktop
+      // Safe Undo/Redo (Ctrl/Cmd+Z) & Space-to-pan on desktop (scoped to canvas hover + blur-safe)
       useEffect(() => {
         const onKeyDown = (e) => {
           const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
           if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-          if (e.code === 'Space' && !e.repeat) {
-            spacePressedRef.current = true;
-            setIsDraggingPan(true);
+          if (e.code === 'Space' && pointerOverCanvasRef.current) {
+            e.preventDefault();
+            if (!e.repeat) {
+              spacePressedRef.current = true;
+              setIsDraggingPan(true);
+            }
           }
           if ((e.ctrlKey || e.metaKey) && !e.altKey) {
             const k = e.key.toLowerCase();
@@ -3095,14 +3254,24 @@
         const onKeyUp = (e) => {
           if (e.code === 'Space') {
             spacePressedRef.current = false;
-            setIsDraggingPan(false);
+            if (!panStateRef.current) setIsDraggingPan(false);
           }
+        };
+        const onWindowBlur = () => {
+          spacePressedRef.current = false;
+          pointerOverCanvasRef.current = false;
+          panStateRef.current = null;
+          preTouchPanCamRef.current = null;
+          activeTouchesRef.current.clear();
+          setIsDraggingPan(false);
         };
         window.addEventListener('keydown', onKeyDown);
         window.addEventListener('keyup', onKeyUp);
+        window.addEventListener('blur', onWindowBlur);
         return () => {
           window.removeEventListener('keydown', onKeyDown);
           window.removeEventListener('keyup', onKeyUp);
+          window.removeEventListener('blur', onWindowBlur);
         };
       }, []);
 
@@ -3190,20 +3359,20 @@
         scheduleRender();
       };
 
-      const appendDrawingSample = (ev) => {
+      const appendDrawingSample = (ev, isFinal = false) => {
         const stroke = activeStrokeRef.current;
         if (!stroke) return;
         const screenPt = getLocalScreenPt(ev);
         const rawWorld = screenToWorld(screenPt.x, screenPt.y);
         const prevSmooth = smoothPtRef.current || rawWorld;
 
-        // Streamline filter: silky cursive curves on Apple Pencil & mouse
-        const streamline = stroke.tool === 'fountain' ? 0.36 : 0.28;
+        // Streamline filter: silky cursive curves; on pen-up catch up closely to lift point
+        const streamline = isFinal ? 0.12 : (stroke.tool === 'fountain' ? 0.36 : 0.28);
         const sx = prevSmooth.x + (rawWorld.x - prevSmooth.x) * (1 - streamline);
         const sy = prevSmooth.y + (rawWorld.y - prevSmooth.y) * (1 - streamline);
 
         const dist = Math.hypot(sx - prevSmooth.x, sy - prevSmooth.y);
-        const minDist = 0.65 / Math.max(0.6, cameraRef.current.zoom);
+        const minDist = (isFinal ? 0.35 : 0.65) / Math.max(0.6, cameraRef.current.zoom);
         if (dist < minDist) return;
 
         const nowT = ev.timeStamp || performance.now();
@@ -3214,7 +3383,9 @@
           hasRealPressureRef.current = true;
         }
 
-        if (hasRealPressureRef.current && ev.pointerType === 'pen' && ev.pressure > 0) {
+        if (isFinal) {
+          nextP = Math.max(0.14, lastPressureRef.current * 0.72);
+        } else if (hasRealPressureRef.current && ev.pointerType === 'pen' && ev.pressure > 0) {
           const targetP = InfiniteInkEngine.clamp(0.12 + ev.pressure * 0.92, 0.1, 1.0);
           nextP = lastPressureRef.current * 0.58 + targetP * 0.42;
         } else {
@@ -3248,13 +3419,21 @@
       };
 
       const handlePointerDown = (e) => {
-        if (e.pointerType === 'pen') setStylusDetected(true);
+        const now = performance.now();
+        const isStylus = e.pointerType === 'pen' || (e.pointerType === 'touch' && now - lastStylusTouchTimeRef.current < 45);
+        if (isStylus) {
+          lastPenActivityTimeRef.current = now;
+          setStylusDetected(true);
+        }
         const screenPt = getLocalScreenPt(e);
 
-        // Palm rejection: while Apple Pencil is actively writing or just lifted, ignore stray palm touches
-        if (e.pointerType === 'touch') {
+        // Palm rejection: ignore stray palm contacts (large width/height, Safari palm radius, active pen stroke/hover, or post-pen cooldown)
+        if (!isStylus && e.pointerType === 'touch') {
           if (drawingPointerTypeRef.current === 'pen' && drawingPointerIdRef.current !== null) return;
-          if (performance.now() - lastPenUpTimeRef.current < 180) return;
+          if (now - lastPenUpTimeRef.current < 200) return;
+          if (now - lastPenActivityTimeRef.current < 120) return;
+          if ((e.width && e.width > 38) || (e.height && e.height > 38)) return;
+          if (now - lastPalmTouchTimeRef.current < 60) return;
         }
 
         const canvas = canvasRef.current;
@@ -3262,14 +3441,56 @@
         e.preventDefault();
         try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
 
+        // --- APPLE PENCIL / STYLUS ROUTING ---
+        if (isStylus) {
+          // If a resting palm briefly panned/zoomed right before Apple Pencil landed (<320ms), roll back that unintended palm drift
+          if (preTouchPanCamRef.current && (now - preTouchPanCamRef.current.t < 320)) {
+            cameraRef.current = {
+              x: preTouchPanCamRef.current.x,
+              y: preTouchPanCamRef.current.y,
+              zoom: preTouchPanCamRef.current.zoom
+            };
+            setZoomPct(Math.round(cameraRef.current.zoom * 100));
+            cameraDirtyRef.current = false;
+            if (cameraSaveTimerRef.current) { clearTimeout(cameraSaveTimerRef.current); cameraSaveTimerRef.current = null; }
+          }
+          preTouchPanCamRef.current = null;
+          panStateRef.current = null;
+          activeTouchesRef.current.clear();
+          if (toolRef.current === 'hand') {
+            panStateRef.current = {
+              type: 'single',
+              pointerId: e.pointerId,
+              lastX: screenPt.x,
+              lastY: screenPt.y
+            };
+            setIsDraggingPan(true);
+            return;
+          }
+          setIsDraggingPan(false);
+          const penEvent = e.pointerType === 'pen' ? e : {
+            pointerId: e.pointerId,
+            pointerType: 'pen',
+            pressure: e.pressure,
+            timeStamp: e.timeStamp,
+            clientX: e.clientX,
+            clientY: e.clientY
+          };
+          startDrawingStroke(penEvent, screenPt);
+          return;
+        }
+
         // --- TOUCH GESTURE ROUTING (iPad / Tablet / Phone) ---
         if (e.pointerType === 'touch') {
           activeTouchesRef.current.set(e.pointerId, screenPt);
 
           // 2+ fingers => always pan + pinch zoom (and discard accidental tiny 1-finger stroke just started)
           if (activeTouchesRef.current.size >= 2) {
+            if (!preTouchPanCamRef.current) {
+              preTouchPanCamRef.current = { ...cameraRef.current, t: now };
+            }
             if (drawingPointerTypeRef.current === 'touch' && drawingPointerIdRef.current !== null) {
-              if (performance.now() - strokeStartTimeRef.current < 220) {
+              if (now - strokeStartTimeRef.current < 220) {
                 activeStrokeRef.current = null;
                 eraserStateRef.current = { active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] };
               } else if (activeStrokeRef.current) {
@@ -3291,6 +3512,9 @@
 
           // 1 finger: pan if Chỉ bút is ON or Hand tool is active; draw if Chỉ bút is OFF
           if (penOnlyRef.current || toolRef.current === 'hand') {
+            if (!preTouchPanCamRef.current) {
+              preTouchPanCamRef.current = { ...cameraRef.current, t: now };
+            }
             panStateRef.current = {
               type: 'single',
               pointerId: e.pointerId,
@@ -3301,25 +3525,6 @@
             return;
           }
 
-          startDrawingStroke(e, screenPt);
-          return;
-        }
-
-        // --- APPLE PENCIL / STYLUS ROUTING ---
-        if (e.pointerType === 'pen') {
-          // Cancel any active touch pan when Apple Pencil touches down
-          panStateRef.current = null;
-          activeTouchesRef.current.clear();
-          if (toolRef.current === 'hand') {
-            panStateRef.current = {
-              type: 'single',
-              pointerId: e.pointerId,
-              lastX: screenPt.x,
-              lastY: screenPt.y
-            };
-            setIsDraggingPan(true);
-            return;
-          }
           startDrawingStroke(e, screenPt);
           return;
         }
@@ -3341,6 +3546,9 @@
       };
 
       const handlePointerMove = (e) => {
+        if (e.pointerType === 'pen') {
+          lastPenActivityTimeRef.current = performance.now();
+        }
         const screenPt = getLocalScreenPt(e);
 
         if (e.pointerType === 'touch') {
@@ -3370,6 +3578,7 @@
             ps.lastMidX = midX;
             ps.lastMidY = midY;
             ps.lastDist = dist;
+            cameraDirtyRef.current = true;
             setZoomPct(Math.round(nextZoom * 100));
             scheduleRender();
             return;
@@ -3388,6 +3597,7 @@
           };
           panStateRef.current.lastX = screenPt.x;
           panStateRef.current.lastY = screenPt.y;
+          cameraDirtyRef.current = true;
           scheduleRender();
           return;
         }
@@ -3416,37 +3626,50 @@
           const coalesced = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
           const samples = (coalesced && coalesced.length > 0) ? coalesced : [e];
           for (let i = 0; i < samples.length; i++) {
-            appendDrawingSample(samples[i]);
+            appendDrawingSample(samples[i], false);
           }
           scheduleRender();
         }
       };
 
       const handlePointerEnd = (e) => {
+        const isCancel = e.type === 'pointercancel';
         try { canvasRef.current?.releasePointerCapture(e.pointerId); } catch (err) {}
 
-        if (e.pointerType === 'pen') {
-          lastPenUpTimeRef.current = performance.now();
+        if (e.pointerType === 'pen' || drawingPointerTypeRef.current === 'pen') {
+          const now = performance.now();
+          lastPenUpTimeRef.current = now;
+          lastPenActivityTimeRef.current = now;
         }
 
+        let endedPan = false;
         if (e.pointerType === 'touch') {
           activeTouchesRef.current.delete(e.pointerId);
           if (panStateRef.current && panStateRef.current.type === 'pinch') {
             if (activeTouchesRef.current.size < 2) {
-              if (activeTouchesRef.current.size === 1) {
+              if (!isCancel && activeTouchesRef.current.size === 1) {
                 const [remId, remPt] = Array.from(activeTouchesRef.current.entries())[0];
                 panStateRef.current = { type: 'single', pointerId: remId, lastX: remPt.x, lastY: remPt.y };
               } else {
                 panStateRef.current = null;
+                endedPan = true;
                 setIsDraggingPan(false);
               }
             }
+          }
+          if (activeTouchesRef.current.size === 0) {
+            preTouchPanCamRef.current = null;
           }
         }
 
         if (panStateRef.current && panStateRef.current.type === 'single' && panStateRef.current.pointerId === e.pointerId) {
           panStateRef.current = null;
-          setIsDraggingPan(false);
+          endedPan = true;
+          setIsDraggingPan(spacePressedRef.current);
+        }
+
+        if (endedPan && !isCancel && cameraDirtyRef.current) {
+          scheduleCameraSave();
         }
 
         if (drawingPointerIdRef.current !== e.pointerId) return;
@@ -3457,11 +3680,19 @@
           const didErase = eraserStateRef.current.didErase;
           eraserStateRef.current = { active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] };
           scheduleRender();
-          if (didErase) persistSketch();
+          if (didErase) persistSketch({ immediatePreview: true });
           return;
         }
 
         if (activeStrokeRef.current) {
+          if (isCancel) {
+            // Discard OS-cancelled / palm-cancelled touch strokes cleanly instead of saving stray ink
+            activeStrokeRef.current = null;
+            setHasInk(Boolean(strokesRef.current.length > 0 || legacyBgUrlRef.current));
+            scheduleRender();
+            return;
+          }
+          appendDrawingSample(e, true);
           const completed = activeStrokeRef.current;
           activeStrokeRef.current = null;
           pushUndoSnapshot();
@@ -3487,6 +3718,8 @@
           {/* Inline Infinite Paper Surface */}
           <div
             ref={containerRef}
+            onPointerEnter={() => { pointerOverCanvasRef.current = true; }}
+            onPointerLeave={() => { pointerOverCanvasRef.current = false; }}
             className={`relative w-full rounded-2xl overflow-hidden border border-black/[0.12] dark:border-white/[0.18] shadow-inner select-none bg-[#FBF9F1] transition-[height] duration-200 ${
               expanded ? 'h-[480px] sm:h-[580px]' : 'h-[340px] sm:h-[400px]'
             }`}
@@ -3506,7 +3739,7 @@
             <div className="pointer-events-none absolute top-2.5 inset-x-2 flex justify-center z-10">
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="pointer-events-auto max-w-full overflow-x-auto scrollbar-none flex items-center gap-1 px-2 py-1 rounded-full bg-white/95 backdrop-blur-md border border-black/[0.09] shadow-[0_6px_22px_-4px_rgba(20,16,8,0.14)] text-slate-700"
+                className="pointer-events-auto max-w-full overflow-x-auto scrollbar-none flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-1 rounded-full bg-white/95 backdrop-blur-md border border-black/[0.09] shadow-[0_6px_22px_-4px_rgba(20,16,8,0.14)] text-slate-700"
               >
                 {/* Undo / Redo */}
                 <button
@@ -3808,7 +4041,12 @@
                 <button
                   type="button"
                   onClick={() => {
-                    const url = lastPreviewUrlRef.current || InfiniteInkEngine.renderPreviewPng(strokesRef.current, legacyImgRef.current, paperBgRef.current);
+                    if (previewDirtyRef.current) {
+                      previewDirtyRef.current = false;
+                      if (previewTimerRef.current) { clearTimeout(previewTimerRef.current); previewTimerRef.current = null; }
+                      persistSketch({ immediatePreview: true });
+                    }
+                    const url = lastPreviewUrlRef.current || InfiniteInkEngine.renderPreviewPng(strokesRef.current, legacyImgRef.current, paperBgRef.current) || legacyBgUrlRef.current;
                     if (url) onPreview(url);
                   }}
                   title="Xem ảnh toàn màn hình ghi chú viết tay"
@@ -3972,7 +4210,7 @@
           noteObj.text ||
           (noteObj.images && noteObj.images.length > 0) ||
           noteObj.sketch ||
-          (noteObj.sketchVectors && Array.isArray(noteObj.sketchVectors.strokes) && noteObj.sketchVectors.strokes.length > 0)
+          (noteObj.sketchVectors && ((Array.isArray(noteObj.sketchVectors.strokes) && noteObj.sketchVectors.strokes.length > 0) || noteObj.sketchVectors.legacyBg))
         )
       );
       const [previewImage, setPreviewImage] = useState(null);
@@ -6789,7 +7027,7 @@
                             }`}
                           >
                             <span>✒️ Viết tay vô hạn</span>
-                            {(notes[currentQ.id]?.sketch || notes[currentQ.id]?.sketchVectors?.strokes?.length > 0) && (
+                            {(notes[currentQ.id]?.sketch || notes[currentQ.id]?.sketchVectors?.strokes?.length > 0 || notes[currentQ.id]?.sketchVectors?.legacyBg) && (
                               <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
                             )}
                           </button>
