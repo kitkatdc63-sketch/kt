@@ -517,14 +517,38 @@
       '3': 'ba'
     };
 
+    const VN_TONE_RE = /[\u0300\u0301\u0303\u0309\u0323]/g;
+    const VN_WORD_EQUIV = {
+      'sy\u0303': 'si\u0303', // sỹ ↔ sĩ (bác sĩ, dược sĩ)
+      'ly\u0301': 'li\u0301', // lý ↔ lí (hợp lý, dược lý)
+      'ky\u0303': 'ki\u0303', // kỹ ↔ kĩ
+      'my\u0303': 'mi\u0303', // mỹ ↔ mĩ
+      'ty\u0309': 'ti\u0309', // tỷ ↔ tỉ
+      'ky\u0300': 'ki\u0300', // kỳ ↔ kì
+      'enzyme': 'enzym'       // enzyme ↔ enzym
+    };
+
+    function canonicalizeVietnameseSyllable(word) {
+      const nfd = word.normalize('NFD');
+      const tones = nfd.match(VN_TONE_RE) || [];
+      // Preserve base letters + vowel quality marks (â, ă, ê, ô, ơ, ư, đ) in exact order;
+      // hoist tone mark to end of syllable so old/new Vietnamese tone placement
+      // (e.g. hóa vs hoá, hủy vs huỷ, khỏe vs khoẻ, loét vs lóet) matches strictly by meaning.
+      const base = nfd.replace(VN_TONE_RE, '').normalize('NFC');
+      const canon = base + tones.join('');
+      return VN_WORD_EQUIV[canon] || canon;
+    }
+
     function normalizeBlankSegment(val) {
       if (val === undefined || val === null) return '';
-      return String(val)
+      const cleaned = String(val)
         .normalize('NFC')
         .replace(/^\{+|\}+$/g, '')
         .trim()
         .toLowerCase()
         .replace(/\s+/g, ' ');
+      if (!cleaned) return '';
+      return cleaned.split(' ').map(canonicalizeVietnameseSyllable).join(' ');
     }
 
     function singleBlankMatch(userPart, targetPart) {
@@ -532,7 +556,8 @@
       const t = normalizeBlankSegment(targetPart);
       if (!u || !t) return false;
       if (u === t) return true;
-      if ((t === 'một' || t === 'ba') && NUMBER_WORD_EQUIV[t] === u) return true;
+      const rawTarget = String(targetPart || '').normalize('NFC').replace(/^\{+|\}+$/g, '').trim().toLowerCase();
+      if (NUMBER_WORD_EQUIV[rawTarget] && normalizeBlankSegment(NUMBER_WORD_EQUIV[rawTarget]) === u) return true;
       return false;
     }
 
@@ -1997,6 +2022,437 @@
       );
     }
 
+    // --- 9B. IPAD / STYLUS HANDWRITING SKETCHPAD COMPONENT ---
+    function StylusSketchPad({ questionId, initialDataUrl, onSaveSketch, onPreview }) {
+      const CANVAS_W = 1200;
+      const CANVAS_H = 600;
+      const canvasRef = useRef(null);
+      const isDrawingRef = useRef(false);
+      const lastPointRef = useRef(null);
+      const lastMidRef = useRef(null);
+      const activePointerIdRef = useRef(null);
+      const undoStackRef = useRef([]);
+      const loadedQIdRef = useRef(null);
+      const lastSavedUrlRef = useRef('');
+
+      const [tool, setTool] = useState('pen'); // 'pen' | 'highlighter' | 'eraser'
+      const [color, setColor] = useState('#1E293B');
+      const [strokeSize, setStrokeSize] = useState(4);
+      const [penOnly, setPenOnly] = useState(() => {
+        try { return localStorage.getItem('eduquiz_dls_pen_only') === 'true'; } catch (e) { return false; }
+      });
+      const [paperBg, setPaperBg] = useState(() => {
+        try { return localStorage.getItem('eduquiz_dls_paper_bg') || 'dots'; } catch (e) { return 'dots'; }
+      });
+      const [expanded, setExpanded] = useState(false);
+      const [undoCount, setUndoCount] = useState(0);
+      const [hasInk, setHasInk] = useState(Boolean(initialDataUrl));
+      const [stylusDetected, setStylusDetected] = useState(false);
+
+      const INK_COLORS = [
+        { hex: '#1E293B', label: 'Đen mực' },
+        { hex: '#007AFF', label: 'Xanh dương' },
+        { hex: '#DC2626', label: 'Đỏ nổi bật' },
+        { hex: '#15803D', label: 'Xanh lá' }
+      ];
+
+      useEffect(() => {
+        try { localStorage.setItem('eduquiz_dls_pen_only', String(penOnly)); } catch (e) {}
+      }, [penOnly]);
+
+      useEffect(() => {
+        try { localStorage.setItem('eduquiz_dls_paper_bg', paperBg); } catch (e) {}
+      }, [paperBg]);
+
+      // Load saved sketch when switching question or receiving cloud hydration
+      useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const qChanged = loadedQIdRef.current !== questionId;
+        if (!qChanged && (initialDataUrl || '') === lastSavedUrlRef.current) return;
+
+        loadedQIdRef.current = questionId;
+        lastSavedUrlRef.current = initialDataUrl || '';
+        undoStackRef.current = [];
+        setUndoCount(0);
+        ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+
+        if (initialDataUrl) {
+          setHasInk(true);
+          const img = new Image();
+          img.onload = () => {
+            if (loadedQIdRef.current !== questionId) return;
+            ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+            ctx.drawImage(img, 0, 0, CANVAS_W, CANVAS_H);
+          };
+          img.src = initialDataUrl;
+        } else {
+          setHasInk(false);
+        }
+      }, [questionId, initialDataUrl]);
+
+      // iPad Safari: prevent page scroll when Apple Pencil touches canvas in penOnly mode
+      useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const handleTouch = (e) => {
+          if (!penOnly) {
+            e.preventDefault();
+            return;
+          }
+          if (e.touches && Array.from(e.touches).some(t => t.touchType === 'stylus')) {
+            e.preventDefault();
+          }
+        };
+        canvas.addEventListener('touchstart', handleTouch, { passive: false });
+        canvas.addEventListener('touchmove', handleTouch, { passive: false });
+        return () => {
+          canvas.removeEventListener('touchstart', handleTouch);
+          canvas.removeEventListener('touchmove', handleTouch);
+        };
+      }, [penOnly]);
+
+      const getCanvasPoint = (e) => {
+        const canvas = canvasRef.current;
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: (e.clientX - rect.left) * (CANVAS_W / rect.width),
+          y: (e.clientY - rect.top) * (CANVAS_H / rect.height)
+        };
+      };
+
+      const pushUndoSnapshot = () => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        try {
+          const snap = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H);
+          undoStackRef.current.push(snap);
+          if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+          setUndoCount(undoStackRef.current.length);
+        } catch (err) {}
+      };
+
+      const isCanvasBlank = (canvas) => {
+        const ctx = canvas.getContext('2d');
+        const data = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H).data;
+        for (let i = 3; i < data.length; i += 16) {
+          if (data[i] !== 0) return false;
+        }
+        return true;
+      };
+
+      const persistCanvas = () => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        if (isCanvasBlank(canvas)) {
+          lastSavedUrlRef.current = '';
+          setHasInk(false);
+          onSaveSketch('');
+        } else {
+          const dataUrl = canvas.toDataURL('image/png');
+          lastSavedUrlRef.current = dataUrl;
+          setHasInk(true);
+          onSaveSketch(dataUrl);
+        }
+      };
+
+      const handlePointerDown = (e) => {
+        if (e.pointerType === 'pen') setStylusDetected(true);
+        if (penOnly && e.pointerType === 'touch') return;
+        if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+
+        e.preventDefault();
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+
+        pushUndoSnapshot();
+        isDrawingRef.current = true;
+        activePointerIdRef.current = e.pointerId;
+        const pt = getCanvasPoint(e);
+        lastPointRef.current = pt;
+        lastMidRef.current = pt;
+
+        // Draw initial dot for taps/periods
+        const ctx = canvas.getContext('2d');
+        const pressure = (e.pointerType === 'pen' && e.pressure > 0) ? e.pressure : 0.5;
+        ctx.save();
+        if (tool === 'eraser') {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.fillStyle = 'rgba(0,0,0,1)';
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, strokeSize * 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (tool === 'highlighter') {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalAlpha = 0.32;
+          ctx.fillStyle = '#FACC15';
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, strokeSize * 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.fillStyle = color;
+          const r = Math.max(1.2, strokeSize * (0.65 + pressure * 0.7) * 0.5);
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      };
+
+      const handlePointerMove = (e) => {
+        if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
+        if (penOnly && e.pointerType === 'touch') return;
+        e.preventDefault();
+
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const pt = getCanvasPoint(e);
+        const prev = lastPointRef.current || pt;
+        const prevMid = lastMidRef.current || prev;
+        const mid = { x: (prev.x + pt.x) / 2, y: (prev.y + pt.y) / 2 };
+        const pressure = (e.pointerType === 'pen' && e.pressure > 0) ? e.pressure : 0.5;
+
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        if (tool === 'eraser') {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.strokeStyle = 'rgba(0,0,0,1)';
+          ctx.lineWidth = strokeSize * 5;
+        } else if (tool === 'highlighter') {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalAlpha = 0.28;
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = strokeSize * 5.2;
+        } else {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = Math.max(1.8, strokeSize * (0.65 + pressure * 0.7));
+        }
+
+        ctx.beginPath();
+        ctx.moveTo(prevMid.x, prevMid.y);
+        ctx.quadraticCurveTo(prev.x, prev.y, mid.x, mid.y);
+        ctx.stroke();
+        ctx.restore();
+
+        lastPointRef.current = pt;
+        lastMidRef.current = mid;
+      };
+
+      const handlePointerEnd = (e) => {
+        if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
+        isDrawingRef.current = false;
+        activePointerIdRef.current = null;
+        lastPointRef.current = null;
+        lastMidRef.current = null;
+        try { canvasRef.current?.releasePointerCapture(e.pointerId); } catch (err) {}
+        persistCanvas();
+      };
+
+      const handleUndo = () => {
+        const canvas = canvasRef.current;
+        if (!canvas || undoStackRef.current.length === 0) return;
+        const ctx = canvas.getContext('2d');
+        const prevSnap = undoStackRef.current.pop();
+        ctx.putImageData(prevSnap, 0, 0);
+        setUndoCount(undoStackRef.current.length);
+        SoundFX.tick();
+        persistCanvas();
+      };
+
+      const handleClear = () => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        if (hasInk && !window.confirm('Xóa toàn bộ nét viết tay của câu này?')) return;
+        pushUndoSnapshot();
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+        SoundFX.tick();
+        persistCanvas();
+      };
+
+      const paperStyle = paperBg === 'dots'
+        ? { backgroundColor: '#FAF9F5', backgroundImage: 'radial-gradient(#CBD5E1 1.15px, transparent 1.15px)', backgroundSize: '20px 20px' }
+        : paperBg === 'lines'
+        ? { backgroundColor: '#FAF9F5', backgroundImage: 'repeating-linear-gradient(to bottom, transparent, transparent 27px, #E2E8F0 27px, #E2E8F0 28px)' }
+        : { backgroundColor: '#FAF9F5' };
+
+      return (
+        <div id="stylus-sketchpad-wrap" className="space-y-2.5">
+          {/* Compact Stylus Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            {/* Tools + Colors */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => setTool('pen')}
+                  title="Bút viết"
+                  className={`px-2.5 py-1 rounded-full font-semibold transition ${tool === 'pen' ? 'bg-[#007AFF] text-white shadow-sm' : 'text-slate-600 dark:text-slate-300'}`}
+                >
+                  ✏️ Bút
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTool('highlighter')}
+                  title="Bút nhớ vàng"
+                  className={`px-2.5 py-1 rounded-full font-semibold transition ${tool === 'highlighter' ? 'bg-amber-400 text-slate-900 shadow-sm' : 'text-slate-600 dark:text-slate-300'}`}
+                >
+                  🖍️ Nhớ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTool('eraser')}
+                  title="Tẩy nét viết"
+                  className={`px-2.5 py-1 rounded-full font-semibold transition ${tool === 'eraser' ? 'bg-slate-800 dark:bg-white text-white dark:text-slate-900 shadow-sm' : 'text-slate-600 dark:text-slate-300'}`}
+                >
+                  🧹 Tẩy
+                </button>
+              </div>
+
+              {/* Colors */}
+              {tool === 'pen' && (
+                <div className="flex items-center gap-1 px-1.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
+                  {INK_COLORS.map(c => (
+                    <button
+                      key={c.hex}
+                      type="button"
+                      title={c.label}
+                      onClick={() => setColor(c.hex)}
+                      style={{ backgroundColor: c.hex }}
+                      className={`w-5 h-5 rounded-full border-2 transition ${color === c.hex ? 'border-[#007AFF] scale-110 ring-2 ring-[#007AFF]/30' : 'border-white/80 dark:border-slate-700'}`}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {/* Stroke sizes */}
+              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
+                {[{ v: 2.8, lbl: 'S' }, { v: 4.5, lbl: 'M' }, { v: 8, lbl: 'L' }].map(sz => (
+                  <button
+                    key={sz.lbl}
+                    type="button"
+                    onClick={() => setStrokeSize(sz.v)}
+                    className={`w-6 h-6 rounded-full text-[11px] font-bold transition ${strokeSize === sz.v ? 'bg-white dark:bg-slate-700 text-[#007AFF] shadow-sm' : 'text-slate-500 dark:text-slate-400'}`}
+                  >
+                    {sz.lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Palm Rejection + Paper + Undo/Clear */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                id="stylus-pen-only-btn"
+                type="button"
+                onClick={() => { SoundFX.tick(); setPenOnly(v => !v); }}
+                title="Bật để chống tì tay trên iPad: chỉ nhận Apple Pencil/bút cảm ứng, ngón tay để cuộn trang"
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border apple-press transition ${
+                  penOnly
+                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-black/[0.04] dark:bg-white/[0.08] border-transparent text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                ✋ Chống tì tay: {penOnly ? 'BẬT' : 'TẮT'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPaperBg(p => p === 'dots' ? 'lines' : p === 'lines' ? 'blank' : 'dots')}
+                title="Đổi nền giấy viết (Chấm bi / Dòng kẻ / Trống)"
+                className="px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] text-[11px] font-medium text-slate-600 dark:text-slate-300 apple-press"
+              >
+                📄 {paperBg === 'dots' ? 'Chấm bi' : paperBg === 'lines' ? 'Dòng kẻ' : 'Trống'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={undoCount === 0}
+                title="Hoàn tác nét vừa viết"
+                className="px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 apple-press"
+              >
+                ↩️ Hoàn tác
+              </button>
+
+              <button
+                type="button"
+                onClick={handleClear}
+                disabled={!hasInk}
+                title="Xóa toàn bộ bảng viết"
+                className="px-2.5 py-1 rounded-full bg-red-500/10 text-[#FF3B30] text-[11px] font-medium disabled:opacity-40 apple-press"
+              >
+                🗑️ Xóa
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setExpanded(v => !v)}
+                title={expanded ? 'Thu gọn chiều cao bảng viết' : 'Mở rộng chiều cao bảng viết'}
+                className="px-2 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] text-[11px] font-medium text-slate-600 dark:text-slate-300 apple-press"
+              >
+                {expanded ? '↕️ Thu gọn' : '↕️ Mở rộng'}
+              </button>
+
+              {hasInk && onPreview && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (lastSavedUrlRef.current) onPreview(lastSavedUrlRef.current);
+                  }}
+                  title="Phóng to toàn màn hình ghi chú viết tay"
+                  className="px-2 py-1 rounded-full bg-blue-500/10 text-[#007AFF] text-[11px] font-semibold apple-press"
+                >
+                  🔍 Phóng to
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Drawing Surface */}
+          <div
+            style={paperStyle}
+            className="relative w-full rounded-2xl overflow-hidden border border-black/[0.12] dark:border-white/[0.18] shadow-inner select-none"
+          >
+            <canvas
+              id="stylus-sketch-canvas"
+              ref={canvasRef}
+              width={CANVAS_W}
+              height={CANVAS_H}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerEnd}
+              onPointerCancel={handlePointerEnd}
+              style={{ touchAction: penOnly ? 'pan-y' : 'none' }}
+              className={`w-full block cursor-crosshair transition-all ${expanded ? 'h-[380px] sm:h-[460px]' : 'h-[230px] sm:h-[290px]'}`}
+            />
+            {!hasInk && (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
+                <span className="text-xl mb-1">✍️</span>
+                <span className="text-xs font-medium">Viết tay trực tiếp bằng Apple Pencil / bút cảm ứng ngay tại đây</span>
+                <span className="text-[11px] opacity-80 mt-0.5">Tự động lưu theo Câu {questionId} & đồng bộ Cloud</span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <span>
+              {stylusDetected
+                ? '✨ Đã nhận diện bút cảm ứng (hỗ trợ lực nhấn).'
+                : '💡 Mẹo iPad: Bật "Chống tì tay" để kê lòng bàn tay viết bằng Apple Pencil, dùng ngón tay cuộn trang.'}
+            </span>
+          </div>
+        </div>
+      );
+    }
+
     // --- 10. MAIN APPLICATION COMPONENT ---
     function App() {
       const urlParams = new URLSearchParams(window.location.search);
@@ -2131,6 +2587,17 @@
       const [isHandbookOpen, setIsHandbookOpen] = useState(false);
       const [isHandbookBannerExpanded, setIsHandbookBannerExpanded] = useState(false);
       const [isNoteOpen, setIsNoteOpen] = useState(() => urlParams.get('note') === '1');
+      const [noteTab, setNoteTab] = useState(() => {
+        try {
+          const saved = localStorage.getItem('eduquiz_dls_note_tab');
+          return saved === 'sketch' ? 'sketch' : 'text';
+        } catch (e) { return 'text'; }
+      });
+      const handleSwitchNoteTab = (tab) => {
+        setNoteTab(tab);
+        try { localStorage.setItem('eduquiz_dls_note_tab', tab); } catch (e) {}
+      };
+      const hasNoteContent = (noteObj) => Boolean(noteObj && (noteObj.text || (noteObj.images && noteObj.images.length > 0) || noteObj.sketch));
       const [previewImage, setPreviewImage] = useState(null);
       const [isSyncOpen, setIsSyncOpen] = useState(() => urlParams.get('sync_modal') === '1');
 
@@ -3434,7 +3901,7 @@
       const countAnswered = useMemo(() => matrixBaseList.filter(q => checkIsAnswered(q)).length, [matrixBaseList, userAnswers, examAnswers, mode, examBlankInputs, examTfSelections, examPairs, examOrderingOrders]);
       const countUnanswered = countAll - countAnswered;
       const countFlagged = useMemo(() => matrixBaseList.filter(q => Boolean(flagged[q.id])).length, [matrixBaseList, flagged]);
-      const countNoted = useMemo(() => matrixBaseList.filter(q => Boolean(notes[q.id]?.text || (notes[q.id]?.images && notes[q.id].images.length > 0))).length, [matrixBaseList, notes]);
+      const countNoted = useMemo(() => matrixBaseList.filter(q => hasNoteContent(notes[q.id])).length, [matrixBaseList, notes]);
       const countWrong = useMemo(() => (mode === 'exam' && !examSubmitted) ? 0 : matrixBaseList.filter(q => checkIsWrong(q)).length, [matrixBaseList, userAnswers, examAnswers, mode, examSubmitted, examBlankInputs, examTfSelections, examPairs, examOrderingOrders]);
       const countReview = useMemo(() => matrixBaseList.filter(q => Boolean(q.needsReview || q.examNote)).length, [matrixBaseList]);
       const currentPoolAnsweredCount = useMemo(() => activeQuestions.filter(q => checkIsAnswered(q)).length, [activeQuestions, userAnswers, examAnswers, mode, examBlankInputs, examTfSelections, examPairs, examOrderingOrders]);
@@ -3444,7 +3911,7 @@
         if (matrixFilter === 'answered') return list.filter(q => checkIsAnswered(q));
         if (matrixFilter === 'unanswered') return list.filter(q => !checkIsAnswered(q));
         if (matrixFilter === 'flagged') return list.filter(q => Boolean(flagged[q.id]));
-        if (matrixFilter === 'noted') return list.filter(q => Boolean(notes[q.id]?.text || (notes[q.id]?.images && notes[q.id].images.length > 0)));
+        if (matrixFilter === 'noted') return list.filter(q => hasNoteContent(notes[q.id]));
         if (matrixFilter === 'wrong') return list.filter(q => checkIsWrong(q));
         if (matrixFilter === 'review') return list.filter(q => Boolean(q.needsReview || q.examNote));
         return list;
@@ -3687,6 +4154,26 @@
         const updated = { ...(notes[qId] || {}), text, images: notes[qId]?.images || [], updatedAt: Date.now() };
         EduNotesDB.set(qId, updated);
         handleSaveAndSync({ ...notes, [qId]: updated });
+      };
+
+      const handleUpdateNoteSketch = (qId, sketchDataUrl) => {
+        const existing = notes[qId] || {};
+        const updated = {
+          ...existing,
+          text: existing.text || '',
+          images: existing.images || [],
+          sketch: sketchDataUrl || '',
+          updatedAt: Date.now()
+        };
+        if (!updated.text && updated.images.length === 0 && !updated.sketch) {
+          EduNotesDB.delete(qId);
+          const all = { ...notes };
+          delete all[qId];
+          handleSaveAndSync(all);
+        } else {
+          EduNotesDB.set(qId, updated);
+          handleSaveAndSync({ ...notes, [qId]: updated });
+        }
       };
 
       const handlePasteImage = async (e, qId) => {
@@ -4366,7 +4853,43 @@
                 </div>
 
                 {mode === 'exam' ? (
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                    {examRunning && currentQ && (
+                      <>
+                        <button
+                          id="leitner-toggle-btn"
+                          onClick={() => { SoundFX.tick(); pushToLeitnerBox1(currentQ.id, true); }}
+                          title="Đưa vào Hộp 1 Ôn ngắt quãng"
+                          className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold apple-press ${
+                            leitnerBoxes.box1.includes(currentQ.id)
+                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
+                              : leitnerBoxes.box2.includes(currentQ.id)
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30'
+                              : leitnerBoxes.box3.includes(currentQ.id)
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                              : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300 hover:bg-black/[0.08]'
+                          }`}
+                        >
+                          <span>🧠</span>
+                          <span>
+                            {leitnerBoxes.box1.includes(currentQ.id) ? 'Hộp 1' : leitnerBoxes.box2.includes(currentQ.id) ? 'Hộp 2' : leitnerBoxes.box3.includes(currentQ.id) ? 'Hộp 3' : 'Ôn lại'}
+                          </span>
+                        </button>
+                        <button
+                          id="note-toggle-btn"
+                          onClick={() => { SoundFX.tick(); setIsNoteOpen(v => !v); }}
+                          title="Ghi chú chữ, viết tay iPad & dán ảnh (Phím N)"
+                          className={`flex items-center gap-1 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold apple-press ${
+                            hasNoteContent(notes[currentQ.id])
+                              ? 'bg-[#007AFF] text-white shadow-sm'
+                              : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-700 dark:text-slate-200 hover:bg-black/[0.08]'
+                          }`}
+                        >
+                          <span>📝</span>
+                          <span>{hasNoteContent(notes[currentQ.id]) ? 'Đã có ghi chú' : 'Ghi chú (N)'}</span>
+                        </button>
+                      </>
+                    )}
                     {examRunning && !examSubmitted && (
                       <>
                         <div className={`font-mono text-xs font-bold tracking-wider px-3 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] flex items-center gap-1.5 ${
@@ -4387,28 +4910,53 @@
                   </div>
                 ) : (
                   <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                    {mode === 'practice' && (
-                      <button
-                        id="shuffle-questions-btn"
-                        onClick={handleShuffleQuestions}
-                        title="Xáo trộn toàn bộ thứ tự câu hỏi"
-                        className="px-2.5 sm:px-3 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] text-xs font-semibold text-slate-700 dark:text-slate-200 apple-press flex items-center gap-1"
-                      >
-                        <span>🔀</span>
-                        <span className="hidden sm:inline">Xáo câu hỏi</span>
-                      </button>
+                    {currentQ && (mode === 'practice' || (mode === 'spaced' && spacedSessionRunning)) && (
+                      <>
+                        <button
+                          id="leitner-toggle-btn"
+                          onClick={() => { SoundFX.tick(); pushToLeitnerBox1(currentQ.id, true); }}
+                          title="Đưa vào Hộp 1 Ôn ngắt quãng"
+                          className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold apple-press ${
+                            leitnerBoxes.box1.includes(currentQ.id)
+                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
+                              : leitnerBoxes.box2.includes(currentQ.id)
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30'
+                              : leitnerBoxes.box3.includes(currentQ.id)
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                              : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300 hover:bg-black/[0.08]'
+                          }`}
+                        >
+                          <span>🧠</span>
+                          <span>
+                            {leitnerBoxes.box1.includes(currentQ.id) ? 'Hộp 1' : leitnerBoxes.box2.includes(currentQ.id) ? 'Hộp 2' : leitnerBoxes.box3.includes(currentQ.id) ? 'Hộp 3' : 'Ôn lại'}
+                          </span>
+                        </button>
+                        <button
+                          id="note-toggle-btn"
+                          onClick={() => { SoundFX.tick(); setIsNoteOpen(v => !v); }}
+                          title="Ghi chú chữ, viết tay iPad & dán ảnh (Phím N)"
+                          className={`flex items-center gap-1 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold apple-press ${
+                            hasNoteContent(notes[currentQ.id])
+                              ? 'bg-[#007AFF] text-white shadow-sm'
+                              : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-700 dark:text-slate-200 hover:bg-black/[0.08]'
+                          }`}
+                        >
+                          <span>📝</span>
+                          <span>{hasNoteContent(notes[currentQ.id]) ? 'Đã có ghi chú' : 'Ghi chú (N)'}</span>
+                        </button>
+                      </>
                     )}
-                    <button
-                      id="shuffle-options-btn"
-                      onClick={handleShuffleAllOptions}
-                      title="Xáo trộn toàn bộ đáp án & nhận định Đúng/Sai (Phím D)"
-                      className="px-2.5 sm:px-3 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] text-xs font-semibold text-slate-700 dark:text-slate-200 apple-press flex items-center gap-1"
-                    >
-                      <span>🎲</span>
-                      <span className="hidden sm:inline">Xáo đáp án</span>
-                    </button>
                     {mode === 'practice' && (
                       <>
+                        <button
+                          id="shuffle-questions-btn"
+                          onClick={handleShuffleQuestions}
+                          title="Xáo trộn toàn bộ thứ tự câu hỏi"
+                          className="px-2.5 sm:px-3 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] hover:bg-black/[0.08] text-xs font-semibold text-slate-700 dark:text-slate-200 apple-press flex items-center gap-1"
+                        >
+                          <span>🔀</span>
+                          <span className="hidden sm:inline">Xáo câu hỏi</span>
+                        </button>
                         <button
                           id="reset-order-btn"
                           onClick={handleResetOrder}
@@ -4743,38 +5291,29 @@
 
                   {/* Quick Actions */}
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                      onClick={() => { SoundFX.tick(); pushToLeitnerBox1(currentQ.id, true); }}
-                      title="Đưa vào Hộp 1 Ôn ngắt quãng"
-                      className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold apple-press ${
-                        leitnerBoxes.box1.includes(currentQ.id)
-                          ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
-                          : leitnerBoxes.box2.includes(currentQ.id)
-                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30'
-                          : leitnerBoxes.box3.includes(currentQ.id)
-                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
-                          : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-black/[0.04]'
-                      }`}
-                    >
-                      <span>🧠</span>
-                      <span className="hidden sm:inline">
-                        {leitnerBoxes.box1.includes(currentQ.id) ? 'Hộp 1' : leitnerBoxes.box2.includes(currentQ.id) ? 'Hộp 2' : leitnerBoxes.box3.includes(currentQ.id) ? 'Hộp 3' : 'Ôn lại'}
-                      </span>
-                    </button>
+                    {mode === 'practice' && (
+                      <button
+                        id="reset-current-btn"
+                        onClick={handleResetCurrent}
+                        title="Làm lại câu hỏi này (Phím R)"
+                        className="flex items-center gap-1 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold text-slate-600 dark:text-slate-300 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] apple-press"
+                      >
+                        <span>↺</span>
+                        <span>Làm lại câu này</span>
+                      </button>
+                    )}
 
-                    <button
-                      id="note-toggle-btn"
-                      onClick={() => { SoundFX.tick(); setIsNoteOpen(v => !v); }}
-                      title="Ghi chú & dán ảnh kiến thức (Phím N)"
-                      className={`flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold apple-press ${
-                        (notes[currentQ.id]?.text || notes[currentQ.id]?.images?.length > 0)
-                          ? 'bg-[#007AFF] text-white shadow-sm'
-                          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
-                      }`}
-                    >
-                      <span>📝</span>
-                      <span>{(notes[currentQ.id]?.text || notes[currentQ.id]?.images?.length > 0) ? 'Đã có ghi chú' : 'Ghi chú (N)'}</span>
-                    </button>
+                    {mode !== 'exam' && (
+                      <button
+                        id="shuffle-options-btn"
+                        onClick={handleShuffleAllOptions}
+                        title="Xáo trộn toàn bộ đáp án & nhận định Đúng/Sai (Phím D)"
+                        className="flex items-center gap-1 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold text-slate-600 dark:text-slate-300 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] apple-press"
+                      >
+                        <span>🎲</span>
+                        <span>Xáo đáp án</span>
+                      </button>
+                    )}
 
                     <button
                       id="flag-toggle-btn"
@@ -4834,53 +5373,133 @@
                     className="mb-5 p-4 sm:p-5 rounded-2xl bg-slate-500/[0.04] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.1]"
                     onPaste={(e) => handlePasteImage(e, currentQ.id)}
                   >
-                    <div className="flex items-center justify-between mb-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3 text-xs">
                       <span className="font-bold text-slate-800 dark:text-slate-200">
-                        📝 Ghi chú & Ảnh kiến thức (Câu {currentQ.id})
+                        📝 Ghi chú kiến thức (Câu {currentQ.id})
                       </span>
-                      <span className="flex items-center gap-1.5 text-[11px] text-slate-500">
-                        <span className="w-2 h-2 rounded-full bg-[#34C759]"></span>
-                        <span>Tự động lưu web</span>
-                        {lastSyncedTime && <span>• {lastSyncedTime}</span>}
-                      </span>
-                    </div>
-                    <textarea
-                      id="note-textarea"
-                      rows="3"
-                      value={notes[currentQ.id]?.text || ''}
-                      onChange={(e) => handleUpdateNoteText(currentQ.id, e.target.value)}
-                      onPaste={(e) => handlePasteImage(e, currentQ.id)}
-                      placeholder="Ghi chú kiến thức lâm sàng, mẹo ôn thi hoặc bấm Ctrl+V để dán ảnh trực tiếp..."
-                      className="w-full p-3 rounded-xl text-sm bg-white/80 dark:bg-black/40 border border-black/[0.08] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF]"
-                    />
-                    {notes[currentQ.id]?.images?.length > 0 && (
-                      <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        {notes[currentQ.id].images.map((src, idx) => (
-                          <div key={idx} className="relative group rounded-xl overflow-hidden border border-black/10 aspect-video">
-                            <img src={src} alt="Ghi chú ảnh" onClick={() => setPreviewImage(src)} className="w-full h-full object-cover cursor-zoom-in" />
-                            <button
-                              onClick={() => handleDeleteImage(currentQ.id, idx)}
-                              className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/60 hover:bg-[#FF3B30] text-white text-xs flex items-center justify-center"
-                            >
-                              ✕
-                            </button>
-                          </div>
-                        ))}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <div className="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08]">
+                          <button
+                            id="note-tab-text"
+                            type="button"
+                            onClick={() => { SoundFX.tick(); handleSwitchNoteTab('text'); }}
+                            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition ${
+                              noteTab === 'text'
+                                ? 'bg-white dark:bg-[#2C2C2E] text-slate-900 dark:text-white shadow-sm'
+                                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            <span>⌨️ Chữ & Ảnh</span>
+                            {(notes[currentQ.id]?.text || notes[currentQ.id]?.images?.length > 0) && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#007AFF]"></span>
+                            )}
+                          </button>
+                          <button
+                            id="note-tab-sketch"
+                            type="button"
+                            onClick={() => { SoundFX.tick(); handleSwitchNoteTab('sketch'); }}
+                            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition ${
+                              noteTab === 'sketch'
+                                ? 'bg-white dark:bg-[#2C2C2E] text-slate-900 dark:text-white shadow-sm'
+                                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            <span>✍️ Viết tay (iPad / Bút)</span>
+                            {notes[currentQ.id]?.sketch && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
+                            )}
+                          </button>
+                        </div>
+                        <span className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                          <span className="w-2 h-2 rounded-full bg-[#34C759]"></span>
+                          <span>Tự động lưu</span>
+                          {lastSyncedTime && <span>• {lastSyncedTime}</span>}
+                        </span>
                       </div>
+                    </div>
+
+                    {noteTab === 'sketch' ? (
+                      <StylusSketchPad
+                        questionId={currentQ.id}
+                        initialDataUrl={notes[currentQ.id]?.sketch || ''}
+                        onSaveSketch={(dataUrl) => handleUpdateNoteSketch(currentQ.id, dataUrl)}
+                        onPreview={(src) => setPreviewImage(src)}
+                      />
+                    ) : (
+                      <>
+                        <textarea
+                          id="note-textarea"
+                          rows="3"
+                          value={notes[currentQ.id]?.text || ''}
+                          onChange={(e) => handleUpdateNoteText(currentQ.id, e.target.value)}
+                          onPaste={(e) => handlePasteImage(e, currentQ.id)}
+                          placeholder="Ghi chú kiến thức lâm sàng, viết trực tiếp bằng Apple Pencil (Scribble) hoặc bấm Ctrl+V để dán ảnh..."
+                          className="w-full p-3 rounded-xl text-sm bg-white/80 dark:bg-black/40 border border-black/[0.08] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF]"
+                        />
+                        {notes[currentQ.id]?.sketch && (
+                          <div className="mt-3 p-2.5 rounded-xl bg-[#FAF9F5] border border-black/10 flex flex-col sm:flex-row items-start sm:items-center gap-3">
+                            <img
+                              src={notes[currentQ.id].sketch}
+                              alt="Ghi chú viết tay"
+                              onClick={() => setPreviewImage(notes[currentQ.id].sketch)}
+                              className="w-full sm:w-44 h-24 object-contain rounded-lg bg-white border border-black/5 cursor-zoom-in"
+                            />
+                            <div className="flex-1 text-xs space-y-1.5">
+                              <div className="font-bold text-slate-800">✍️ Đã lưu ghi chú viết tay cho câu {currentQ.id}</div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchNoteTab('sketch')}
+                                  className="px-3 py-1 rounded-full bg-[#007AFF] text-white font-semibold text-[11px] apple-press"
+                                >
+                                  ✏️ Mở bảng viết tay để sửa
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewImage(notes[currentQ.id].sketch)}
+                                  className="px-3 py-1 rounded-full bg-black/[0.06] text-slate-700 font-medium text-[11px] apple-press"
+                                >
+                                  🔍 Phóng to
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        {notes[currentQ.id]?.images?.length > 0 && (
+                          <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            {notes[currentQ.id].images.map((src, idx) => (
+                              <div key={idx} className="relative group rounded-xl overflow-hidden border border-black/10 aspect-video">
+                                <img src={src} alt="Ghi chú ảnh" onClick={() => setPreviewImage(src)} className="w-full h-full object-cover cursor-zoom-in" />
+                                <button
+                                  onClick={() => handleDeleteImage(currentQ.id, idx)}
+                                  className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/60 hover:bg-[#FF3B30] text-white text-xs flex items-center justify-center"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
                     )}
+
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => fileInputRef.current?.click()}
-                          className="px-3 py-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] font-medium apple-press"
-                        >
-                          📎 Thêm ảnh từ máy
-                        </button>
-                        <input type="file" ref={fileInputRef} accept="image/*" onChange={(e) => handleUploadImageFile(e, currentQ.id)} className="hidden" />
+                        {noteTab === 'text' && (
+                          <>
+                            <button
+                              onClick={() => fileInputRef.current?.click()}
+                              className="px-3 py-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] font-medium apple-press"
+                            >
+                              📎 Thêm ảnh từ máy
+                            </button>
+                            <input type="file" ref={fileInputRef} accept="image/*" onChange={(e) => handleUploadImageFile(e, currentQ.id)} className="hidden" />
+                          </>
+                        )}
                       </div>
-                      {(notes[currentQ.id]?.text || notes[currentQ.id]?.images?.length > 0) && (
+                      {hasNoteContent(notes[currentQ.id]) && (
                         <button onClick={() => handleDeleteNote(currentQ.id)} className="text-[#FF3B30] hover:underline text-[11px] font-medium">
-                          Xóa ghi chú câu này
+                          Xóa toàn bộ ghi chú câu này
                         </button>
                       )}
                     </div>
@@ -5650,16 +6269,6 @@
                 {/* CARD FOOTER NAVIGATION */}
                 <div className="mt-7 pt-4 border-t border-black/[0.06] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2">
-                    {mode === 'practice' && (
-                      <button
-                        id="reset-current-btn"
-                        onClick={handleResetCurrent}
-                        title="Làm lại câu hỏi này (Phím R)"
-                        className="px-3.5 py-2 rounded-full border border-black/[0.08] dark:border-white/[0.12] hover:bg-black/[0.04] text-slate-700 dark:text-slate-300 apple-press font-medium"
-                      >
-                        ↺ Làm lại câu này
-                      </button>
-                    )}
                     <span className="text-[11px] font-bold text-slate-400">BY KIETTRAN-D4A</span>
                   </div>
 
@@ -5787,7 +6396,7 @@
                         const isWrong = checkIsWrong(q);
                         const isCurrent = q.id === currentQ?.id;
                         const isFlag = flagged[q.id];
-                        const hasNote = Boolean(notes[q.id]?.text || notes[q.id]?.images?.length > 0);
+                        const hasNote = hasNoteContent(notes[q.id]);
                         const examOrderIdx = mode === 'exam' ? examQuestions.findIndex(item => item.id === q.id) : -1;
 
                         let btnStyle = 'bg-black/[0.04] dark:bg-white/[0.06] text-slate-700 dark:text-slate-300';
@@ -6141,7 +6750,7 @@
 
           {previewImage && (
             <div onClick={() => setPreviewImage(null)} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md cursor-zoom-out">
-              <img src={previewImage} alt="Phóng to" className="max-w-full max-h-[88vh] rounded-2xl shadow-2xl" />
+              <img src={previewImage} alt="Phóng to" className="max-w-full max-h-[88vh] rounded-2xl shadow-2xl bg-[#FAF9F5]" />
             </div>
           )}
 
