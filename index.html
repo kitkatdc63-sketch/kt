@@ -525,7 +525,9 @@
       'my\u0303': 'mi\u0303', // mỹ ↔ mĩ
       'ty\u0309': 'ti\u0309', // tỷ ↔ tỉ
       'ky\u0300': 'ki\u0300', // kỳ ↔ kì
-      'enzyme': 'enzym'       // enzyme ↔ enzym
+      'enzyme': 'enzym',      // enzyme ↔ enzym
+      'chelate': 'chelat',    // chelate ↔ chelat
+      'gene': 'gen'           // gene ↔ gen
     };
 
     function canonicalizeVietnameseSyllable(word) {
@@ -2025,7 +2027,7 @@
     // --- 9B. IPAD / STYLUS HANDWRITING SKETCHPAD COMPONENT ---
     function StylusSketchPad({ questionId, initialDataUrl, onSaveSketch, onPreview }) {
       const CANVAS_W = 1200;
-      const CANVAS_H = 600;
+      const CANVAS_H = 680;
       const canvasRef = useRef(null);
       const isDrawingRef = useRef(false);
       const lastPointRef = useRef(null);
@@ -2037,7 +2039,7 @@
 
       const [tool, setTool] = useState('pen'); // 'pen' | 'highlighter' | 'eraser'
       const [color, setColor] = useState('#1E293B');
-      const [strokeSize, setStrokeSize] = useState(4);
+      const [strokeSize, setStrokeSize] = useState(4.5);
       const [penOnly, setPenOnly] = useState(() => {
         try { return localStorage.getItem('eduquiz_dls_pen_only') === 'true'; } catch (e) { return false; }
       });
@@ -2169,6 +2171,7 @@
         try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
 
         pushUndoSnapshot();
+        if (tool !== 'eraser' && !hasInk) setHasInk(true);
         isDrawingRef.current = true;
         activePointerIdRef.current = e.pointerId;
         const pt = getCanvasPoint(e);
@@ -2431,7 +2434,7 @@
               onPointerUp={handlePointerEnd}
               onPointerCancel={handlePointerEnd}
               style={{ touchAction: penOnly ? 'pan-y' : 'none' }}
-              className={`w-full block cursor-crosshair transition-all ${expanded ? 'h-[380px] sm:h-[460px]' : 'h-[230px] sm:h-[290px]'}`}
+              className={`w-full block cursor-crosshair ${expanded ? 'h-[340px] sm:h-[400px]' : 'h-[240px] sm:h-[300px]'}`}
             />
             {!hasInk && (
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
@@ -4854,7 +4857,7 @@
 
                 {mode === 'exam' ? (
                   <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                    {examRunning && currentQ && (
+                    {(examRunning || examSubmitted) && currentQ && (
                       <>
                         <button
                           id="leitner-toggle-btn"
