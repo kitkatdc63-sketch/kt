@@ -4947,13 +4947,17 @@
           studentId: currentUser.user_metadata?.student_id || 'D4A',
           email: currentUser.email
         } : null;
+        const activePracticeQ = practiceQuestions[practiceIndex];
+        const globalPracticeIndex = activePracticeQ
+          ? Math.max(0, RAW_QUESTIONS.findIndex(q => q.id === activePracticeQ.id))
+          : Math.max(0, practiceIndex);
         return {
           notes: notesRef.current,
           leitnerBoxes,
           gamification,
           flagged,
           userAnswers,
-          currentIndex: practiceIndex,
+          currentIndex: globalPracticeIndex,
           studentInfo,
           userMnemonics: userCustomMnemonics,
           ...overrides
@@ -5929,6 +5933,16 @@
         }
       };
 
+      const hasPracticeAnswerOrDraft = (q) => (
+        userAnswers[q.id] !== undefined ||
+        Boolean(blankInputs[q.id] && String(blankInputs[q.id]).trim()) ||
+        Boolean(tfSelections[q.id] && Object.keys(tfSelections[q.id]).length > 0) ||
+        Boolean(tfSubmitted[q.id]) ||
+        Boolean(currentPairs[q.id] && Object.keys(currentPairs[q.id]).length > 0) ||
+        Boolean(orderingOrders[q.id]) ||
+        Boolean(orderingSubmitted[q.id])
+      );
+
       const handleResetChapterProgress = (chapterId) => {
         if (mode !== 'practice') return;
         const chapMeta = CHAPTER_META.find(c => c.id === chapterId);
@@ -5936,16 +5950,7 @@
         if (chapQs.length === 0) return;
 
         const chapIds = new Set(chapQs.map(q => q.id));
-        const hasAnyDraftOrAnswer = (q) => (
-          userAnswers[q.id] !== undefined ||
-          Boolean(blankInputs[q.id]) ||
-          Boolean(tfSelections[q.id] && Object.keys(tfSelections[q.id]).length > 0) ||
-          Boolean(tfSubmitted[q.id]) ||
-          Boolean(currentPairs[q.id] && Object.keys(currentPairs[q.id]).length > 0) ||
-          Boolean(orderingOrders[q.id]) ||
-          Boolean(orderingSubmitted[q.id])
-        );
-        const affectedCount = chapQs.filter(hasAnyDraftOrAnswer).length;
+        const affectedCount = chapQs.filter(hasPracticeAnswerOrDraft).length;
         if (affectedCount === 0) {
           SoundFX.tick();
           setShuffleToast(`ℹ️ ${chapMeta ? chapMeta.short : `Bài ${chapterId}`} hiện chưa có đáp án nào để xóa!`);
@@ -5988,7 +5993,8 @@
         setShuffleToast(`↺ Đã xóa đáp án ${chapLabel} — giữ nguyên ghi chú & ghim!`);
 
         if (currentUser && syncKey) {
-          EduCloudSync.push(buildSyncPayload({ userAnswers: nextUserAnswers, currentIndex: 0 }), syncKey);
+          const firstRawIdx = Math.max(0, RAW_QUESTIONS.findIndex(q => q.id === chapQs[0].id));
+          EduCloudSync.push(buildSyncPayload({ userAnswers: nextUserAnswers, currentIndex: firstRawIdx }), syncKey);
         }
       };
 
@@ -8571,7 +8577,7 @@
                     <div className="flex flex-wrap items-center gap-1.5">
                       {CHAPTER_META.map(c => {
                         const chapQs = RAW_QUESTIONS.filter(q => q.chapter === c.id);
-                        const chapDone = chapQs.filter(q => checkIsAnswered(q)).length;
+                        const chapDone = chapQs.filter(hasPracticeAnswerOrDraft).length;
                         return (
                           <button
                             key={c.id}
