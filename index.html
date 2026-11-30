@@ -2024,433 +2024,1800 @@
       );
     }
 
-    // --- 9B. IPAD / STYLUS HANDWRITING SKETCHPAD COMPONENT ---
-    function StylusSketchPad({ questionId, initialDataUrl, onSaveSketch, onPreview }) {
-      const CANVAS_W = 1200;
-      const CANVAS_H = 680;
-      const canvasRef = useRef(null);
-      const isDrawingRef = useRef(false);
-      const lastPointRef = useRef(null);
-      const lastMidRef = useRef(null);
-      const activePointerIdRef = useRef(null);
-      const undoStackRef = useRef([]);
-      const loadedQIdRef = useRef(null);
-      const lastSavedUrlRef = useRef('');
+    // --- 9B. INFINITE PAPER & VECTOR FOUNTAIN PEN ENGINE (IPAD / APPLE PENCIL + DESKTOP) ---
+    const InfiniteInkEngine = (() => {
+      const NIB_ANGLE = -35 * Math.PI / 180;
+      const NIB_SIN = Math.sin(NIB_ANGLE);
+      const NIB_COS = Math.cos(NIB_ANGLE);
+      const LEGACY_RECT = { x: 0, y: 0, w: 960, h: 544 };
 
-      const [tool, setTool] = useState('pen'); // 'pen' | 'highlighter' | 'eraser'
-      const [color, setColor] = useState('#1E293B');
-      const [strokeSize, setStrokeSize] = useState(4.5);
+      const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+      const round1 = (v) => Math.round(v * 10) / 10;
+      const round2 = (v) => Math.round(v * 100) / 100;
+
+      function computeBBox(pts, pad = 4) {
+        if (!pts || pts.length < 3) return null;
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (let i = 0; i < pts.length; i += 3) {
+          const x = pts[i], y = pts[i + 1];
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+        return { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
+      }
+
+      function buildStrokeGeometry(stroke) {
+        const pts = stroke.pts || [];
+        const size = stroke.size || 3.4;
+        const tool = stroke.tool || 'fountain';
+        const rawCount = Math.floor(pts.length / 3);
+        if (rawCount === 0) return { kind: 'empty' };
+
+        if (tool === 'highlighter') {
+          const path = new Path2D();
+          if (rawCount === 1) {
+            path.moveTo(pts[0], pts[1]);
+            path.lineTo(pts[0] + 0.01, pts[1] + 0.01);
+          } else {
+            path.moveTo(pts[0], pts[1]);
+            for (let i = 1; i < rawCount - 1; i++) {
+              const x0 = pts[i * 3], y0 = pts[i * 3 + 1];
+              const x1 = pts[(i + 1) * 3], y1 = pts[(i + 1) * 3 + 1];
+              path.quadraticCurveTo(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            }
+            path.lineTo(pts[(rawCount - 1) * 3], pts[(rawCount - 1) * 3 + 1]);
+          }
+          return { kind: 'highlighter', path };
+        }
+
+        // Deduplicate ultra-close points so tangents never degenerate
+        const P = [];
+        for (let i = 0; i < rawCount; i++) {
+          const x = pts[i * 3], y = pts[i * 3 + 1], p = pts[i * 3 + 2];
+          if (P.length === 0) {
+            P.push({ x, y, p });
+          } else {
+            const prev = P[P.length - 1];
+            const dx = x - prev.x, dy = y - prev.y;
+            if (dx * dx + dy * dy >= 0.04) {
+              P.push({ x, y, p });
+            }
+          }
+        }
+
+        const n = P.length;
+        const cumLen = new Float64Array(n);
+        let totalLen = 0;
+        for (let i = 1; i < n; i++) {
+          const d = Math.hypot(P[i].x - P[i - 1].x, P[i].y - P[i - 1].y);
+          totalLen += d;
+          cumLen[i] = totalLen;
+        }
+
+        // Single tap or micro dot (Vietnamese punctuation, i-dot, dấu nặng)
+        if (n === 1 || totalLen < 0.7) {
+          let ax = 0, ay = 0, ap = 0;
+          for (let i = 0; i < n; i++) { ax += P[i].x; ay += P[i].y; ap += P[i].p; }
+          ax /= n; ay /= n; ap = clamp(ap / n, 0.15, 1);
+          if (tool === 'fountain') {
+            return {
+              kind: 'dot',
+              x: ax,
+              y: ay,
+              rx: Math.max(0.9, size * (0.26 + 0.32 * ap)),
+              ry: Math.max(0.7, size * (0.18 + 0.22 * ap)),
+              rot: NIB_ANGLE
+            };
+          }
+          const rr = Math.max(0.9, size * (0.36 + 0.16 * ap));
+          return { kind: 'dot', x: ax, y: ay, rx: rr, ry: rr, rot: 0 };
+        }
+
+        // Compute smoothed unit tangents
+        const tx = new Float64Array(n);
+        const ty = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+          let ux = 0, uy = 0;
+          if (i > 0) {
+            const dx = P[i].x - P[i - 1].x, dy = P[i].y - P[i - 1].y;
+            const d = Math.hypot(dx, dy) || 1;
+            ux += dx / d; uy += dy / d;
+          }
+          if (i < n - 1) {
+            const dx = P[i + 1].x - P[i].x, dy = P[i + 1].y - P[i].y;
+            const d = Math.hypot(dx, dy) || 1;
+            ux += dx / d; uy += dy / d;
+          }
+          const len = Math.hypot(ux, uy);
+          if (len < 1e-4) {
+            const refIdx = i < n - 1 ? i + 1 : i - 1;
+            const dx = (i < n - 1 ? P[refIdx].x - P[i].x : P[i].x - P[refIdx].x);
+            const dy = (i < n - 1 ? P[refIdx].y - P[i].y : P[i].y - P[refIdx].y);
+            const d = Math.hypot(dx, dy) || 1;
+            tx[i] = dx / d; ty[i] = dy / d;
+          } else {
+            tx[i] = ux / len; ty[i] = uy / len;
+          }
+        }
+
+        // Compute calligraphic + pressure-modulated radius at every vertex
+        const rawR = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+          const press = clamp(P[i].p, 0.08, 1);
+          if (tool === 'fountain') {
+            // Nib angle contrast: crisp hairline along up-right (-35°), rich body on downstrokes
+            const angleFactor = Math.abs(tx[i] * NIB_SIN - ty[i] * NIB_COS);
+            const downFactor = clamp((ty[i] + 1) * 0.5, 0, 1);
+            const calligraphy = 0.44 + 0.38 * angleFactor + 0.18 * downFactor;
+            const pressFactor = 0.44 + 0.84 * Math.pow(press, 0.85);
+            rawR[i] = (size * 0.5) * calligraphy * pressFactor;
+          } else {
+            // Ballpoint: smooth uniform monoline with subtle pressure response
+            rawR[i] = (size * 0.42) * (0.86 + 0.26 * press);
+          }
+        }
+
+        // Smooth radii once so cursive turns never pinch harshly
+        const radii = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+          const rPrev = rawR[Math.max(0, i - 1)];
+          const rCurr = rawR[i];
+          const rNext = rawR[Math.min(n - 1, i + 1)];
+          let r = rPrev * 0.25 + rCurr * 0.5 + rNext * 0.25;
+
+          if (tool === 'fountain') {
+            const taperStart = Math.min(totalLen * 0.26, size * 3.2);
+            const taperEnd = Math.min(totalLen * 0.34, size * 4.4);
+            if (taperStart > 0.1 && cumLen[i] < taperStart) {
+              const t = cumLen[i] / taperStart;
+              r *= (0.28 + 0.72 * Math.sin(t * Math.PI * 0.5));
+            }
+            const rem = totalLen - cumLen[i];
+            if (taperEnd > 0.1 && rem < taperEnd) {
+              const t = rem / taperEnd;
+              r *= (0.14 + 0.86 * Math.pow(t, 0.74));
+            }
+            r = clamp(r, size * 0.12, size * 0.94);
+          } else {
+            const taperEnd = Math.min(totalLen * 0.16, size * 1.8);
+            const rem = totalLen - cumLen[i];
+            if (taperEnd > 0.1 && rem < taperEnd) {
+              const t = rem / taperEnd;
+              r *= (0.45 + 0.55 * t);
+            }
+            r = clamp(r, size * 0.18, size * 0.7);
+          }
+          radii[i] = r;
+        }
+
+        // Build left & right offsets + semicircular start/end caps
+        const left = new Array(n);
+        const right = new Array(n);
+        for (let i = 0; i < n; i++) {
+          const nx = -ty[i], ny = tx[i];
+          left[i] = { x: P[i].x + nx * radii[i], y: P[i].y + ny * radii[i] };
+          right[i] = { x: P[i].x - nx * radii[i], y: P[i].y - ny * radii[i] };
+        }
+
+        const poly = [];
+        const startBaseAngle = Math.atan2(-tx[0], ty[0]); // angle of right[0] relative to P[0]
+        const CAP_STEPS = 5;
+        for (let s = 1; s < CAP_STEPS; s++) {
+          const a = startBaseAngle - (Math.PI * s) / CAP_STEPS;
+          poly.push({ x: P[0].x + Math.cos(a) * radii[0], y: P[0].y + Math.sin(a) * radii[0] });
+        }
+        for (let i = 0; i < n; i++) poly.push(left[i]);
+
+        const last = n - 1;
+        const endBaseAngle = Math.atan2(tx[last], -ty[last]); // angle of left[last] relative to P[last]
+        for (let s = 1; s < CAP_STEPS; s++) {
+          const a = endBaseAngle - (Math.PI * s) / CAP_STEPS;
+          poly.push({ x: P[last].x + Math.cos(a) * radii[last], y: P[last].y + Math.sin(a) * radii[last] });
+        }
+        for (let i = last; i >= 0; i--) poly.push(right[i]);
+
+        const path = new Path2D();
+        const m = poly.length;
+        const startMidX = (poly[m - 1].x + poly[0].x) * 0.5;
+        const startMidY = (poly[m - 1].y + poly[0].y) * 0.5;
+        path.moveTo(startMidX, startMidY);
+        for (let i = 0; i < m; i++) {
+          const curr = poly[i];
+          const next = poly[(i + 1) % m];
+          path.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) * 0.5, (curr.y + next.y) * 0.5);
+        }
+        path.closePath();
+        return { kind: 'fill', path };
+      }
+
+      function ensureCached(stroke) {
+        if (!stroke._geom) {
+          stroke._geom = buildStrokeGeometry(stroke);
+        }
+        if (!stroke._bbox) {
+          const pad = stroke.tool === 'highlighter' ? (stroke.size || 3.4) * 3.2 : (stroke.size || 3.4) * 1.4;
+          stroke._bbox = computeBBox(stroke.pts, pad);
+        }
+        return stroke;
+      }
+
+      function drawStroke(ctx, stroke, isLive = false) {
+        const geom = isLive ? buildStrokeGeometry(stroke) : ensureCached(stroke)._geom;
+        if (!geom || geom.kind === 'empty') return;
+        ctx.save();
+        if (geom.kind === 'highlighter') {
+          ctx.globalAlpha = 0.28;
+          ctx.strokeStyle = stroke.color || '#FACC15';
+          ctx.lineWidth = (stroke.size || 3.4) * 5.2;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.stroke(geom.path);
+        } else if (geom.kind === 'dot') {
+          ctx.fillStyle = stroke.color || '#D98218';
+          ctx.beginPath();
+          ctx.ellipse(geom.x, geom.y, geom.rx, geom.ry, geom.rot, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (geom.kind === 'fill') {
+          ctx.fillStyle = stroke.color || '#D98218';
+          ctx.fill(geom.path);
+        }
+        ctx.restore();
+      }
+
+      function drawInfinitePaper(ctx, cssW, cssH, camera, paperBg) {
+        ctx.fillStyle = '#FBF9F1';
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        if (paperBg === 'blank') return;
+
+        const zoom = camera.zoom;
+        const worldLeft = (0 - camera.x) / zoom;
+        const worldRight = (cssW - camera.x) / zoom;
+        const worldTop = (0 - camera.y) / zoom;
+        const worldBottom = (cssH - camera.y) / zoom;
+
+        ctx.save();
+        if (paperBg === 'grid') {
+          const minorStep = 24;
+          const majorStep = 96;
+
+          // Minor subtle cream-taupe square grid (matches uploaded video)
+          const minorAlpha = clamp((zoom - 0.35) / 0.35, 0, 1) * 0.24;
+          if (minorAlpha > 0.02) {
+            ctx.strokeStyle = `rgba(176, 166, 144, ${minorAlpha.toFixed(3)})`;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            const startX = Math.floor(worldLeft / minorStep) * minorStep;
+            for (let wx = startX; wx <= worldRight + minorStep; wx += minorStep) {
+              if (Math.round(wx) % majorStep === 0) continue;
+              const sx = Math.round(wx * zoom + camera.x) + 0.5;
+              ctx.moveTo(sx, 0);
+              ctx.lineTo(sx, cssH);
+            }
+            const startY = Math.floor(worldTop / minorStep) * minorStep;
+            for (let wy = startY; wy <= worldBottom + minorStep; wy += minorStep) {
+              if (Math.round(wy) % majorStep === 0) continue;
+              const sy = Math.round(wy * zoom + camera.y) + 0.5;
+              ctx.moveTo(0, sy);
+              ctx.lineTo(cssW, sy);
+            }
+            ctx.stroke();
+          }
+
+          // Major grid lines every 4 squares (96 world units)
+          ctx.strokeStyle = 'rgba(156, 146, 122, 0.38)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          const startMX = Math.floor(worldLeft / majorStep) * majorStep;
+          for (let wx = startMX; wx <= worldRight + majorStep; wx += majorStep) {
+            const sx = Math.round(wx * zoom + camera.x) + 0.5;
+            ctx.moveTo(sx, 0);
+            ctx.lineTo(sx, cssH);
+          }
+          const startMY = Math.floor(worldTop / majorStep) * majorStep;
+          for (let wy = startMY; wy <= worldBottom + majorStep; wy += majorStep) {
+            const sy = Math.round(wy * zoom + camera.y) + 0.5;
+            ctx.moveTo(0, sy);
+            ctx.lineTo(cssW, sy);
+          }
+          ctx.stroke();
+        } else if (paperBg === 'dots') {
+          const step = zoom < 0.55 ? 48 : 24;
+          const dotR = clamp(1.05 * Math.sqrt(zoom), 0.8, 1.8);
+          ctx.fillStyle = 'rgba(160, 152, 134, 0.55)';
+          const startX = Math.floor(worldLeft / step) * step;
+          const startY = Math.floor(worldTop / step) * step;
+          for (let wx = startX; wx <= worldRight + step; wx += step) {
+            const sx = wx * zoom + camera.x;
+            for (let wy = startY; wy <= worldBottom + step; wy += step) {
+              const sy = wy * zoom + camera.y;
+              ctx.beginPath();
+              ctx.arc(sx, sy, dotR, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        } else if (paperBg === 'lines') {
+          const step = 32;
+          ctx.strokeStyle = 'rgba(166, 156, 134, 0.38)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          const startY = Math.floor(worldTop / step) * step;
+          for (let wy = startY; wy <= worldBottom + step; wy += step) {
+            const sy = Math.round(wy * zoom + camera.y) + 0.5;
+            ctx.moveTo(0, sy);
+            ctx.lineTo(cssW, sy);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      function pointToSegDistSq(px, py, ax, ay, bx, by) {
+        const dx = bx - ax, dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq < 1e-8) return (px - ax) * (px - ax) + (py - ay) * (py - ay);
+        const t = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+        const cx = ax + t * dx, cy = ay + t * dy;
+        return (px - cx) * (px - cx) + (py - cy) * (py - cy);
+      }
+
+      function segToSegDistSq(ax, ay, bx, by, cx, cy, dx, dy) {
+        // Check if segments properly intersect first
+        const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) => (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
+        if (ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
+            ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)) {
+          return 0;
+        }
+        return Math.min(
+          pointToSegDistSq(ax, ay, cx, cy, dx, dy),
+          pointToSegDistSq(bx, by, cx, cy, dx, dy),
+          pointToSegDistSq(cx, cy, ax, ay, bx, by),
+          pointToSegDistSq(dx, dy, ax, ay, bx, by)
+        );
+      }
+
+      function hitTestStroke(stroke, x1, y1, x2, y2, radius) {
+        ensureCached(stroke);
+        const bb = stroke._bbox;
+        if (!bb) return false;
+        const minEX = Math.min(x1, x2) - radius;
+        const maxEX = Math.max(x1, x2) + radius;
+        const minEY = Math.min(y1, y2) - radius;
+        const maxEY = Math.max(y1, y2) + radius;
+        if (maxEX < bb.minX || minEX > bb.maxX || maxEY < bb.minY || minEY > bb.maxY) return false;
+
+        const pts = stroke.pts || [];
+        const count = Math.floor(pts.length / 3);
+        const extra = stroke.tool === 'highlighter' ? (stroke.size || 3.4) * 2.4 : (stroke.size || 3.4) * 0.7;
+        const threshSq = (radius + extra) * (radius + extra);
+
+        if (count === 1) {
+          return pointToSegDistSq(pts[0], pts[1], x1, y1, x2, y2) <= threshSq;
+        }
+        for (let i = 0; i < count - 1; i++) {
+          const ax = pts[i * 3], ay = pts[i * 3 + 1];
+          const bx = pts[(i + 1) * 3], by = pts[(i + 1) * 3 + 1];
+          if (segToSegDistSq(x1, y1, x2, y2, ax, ay, bx, by) <= threshSq) return true;
+        }
+        return false;
+      }
+
+      function getContentBounds(strokes, hasLegacyBg) {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        let found = false;
+        if (hasLegacyBg) {
+          minX = LEGACY_RECT.x;
+          minY = LEGACY_RECT.y;
+          maxX = LEGACY_RECT.x + LEGACY_RECT.w;
+          maxY = LEGACY_RECT.y + LEGACY_RECT.h;
+          found = true;
+        }
+        for (let i = 0; i < strokes.length; i++) {
+          const bb = ensureCached(strokes[i])._bbox;
+          if (!bb) continue;
+          if (bb.minX < minX) minX = bb.minX;
+          if (bb.minY < minY) minY = bb.minY;
+          if (bb.maxX > maxX) maxX = bb.maxX;
+          if (bb.maxY > maxY) maxY = bb.maxY;
+          found = true;
+        }
+        return found ? { minX, minY, maxX, maxY } : null;
+      }
+
+      function serializeStrokes(strokes) {
+        return strokes.map(s => ({
+          id: s.id,
+          tool: s.tool,
+          color: s.color,
+          size: s.size,
+          pts: s.pts
+        }));
+      }
+
+      function renderPreviewPng(strokes, legacyImg, paperBg) {
+        const bounds = getContentBounds(strokes, Boolean(legacyImg));
+        if (!bounds) return '';
+        const pad = 44;
+        const worldW = Math.max(260, (bounds.maxX - bounds.minX) + pad * 2);
+        const worldH = Math.max(150, (bounds.maxY - bounds.minY) + pad * 2);
+        const scale = clamp(Math.min(1200 / worldW, 900 / worldH), 0.5, 2.0);
+        const outW = Math.max(240, Math.round(worldW * scale));
+        const outH = Math.max(140, Math.round(worldH * scale));
+
+        const off = document.createElement('canvas');
+        off.width = outW;
+        off.height = outH;
+        const ctx = off.getContext('2d');
+        const cam = {
+          x: -(bounds.minX - pad) * scale,
+          y: -(bounds.minY - pad) * scale,
+          zoom: scale
+        };
+
+        drawInfinitePaper(ctx, outW, outH, cam, paperBg || 'grid');
+
+        ctx.save();
+        ctx.translate(cam.x, cam.y);
+        ctx.scale(cam.zoom, cam.zoom);
+
+        if (legacyImg && legacyImg.complete && legacyImg.naturalWidth > 0) {
+          ctx.drawImage(legacyImg, LEGACY_RECT.x, LEGACY_RECT.y, LEGACY_RECT.w, LEGACY_RECT.h);
+        }
+        for (let i = 0; i < strokes.length; i++) {
+          if (strokes[i].tool === 'highlighter') drawStroke(ctx, strokes[i], false);
+        }
+        for (let i = 0; i < strokes.length; i++) {
+          if (strokes[i].tool !== 'highlighter') drawStroke(ctx, strokes[i], false);
+        }
+        ctx.restore();
+
+        try {
+          return off.toDataURL('image/png');
+        } catch (err) {
+          return '';
+        }
+      }
+
+      return {
+        LEGACY_RECT,
+        clamp,
+        round1,
+        round2,
+        computeBBox,
+        ensureCached,
+        drawStroke,
+        drawInfinitePaper,
+        hitTestStroke,
+        getContentBounds,
+        serializeStrokes,
+        renderPreviewPng
+      };
+    })();
+
+    // --- 9C. IPAD / STYLUS INFINITE PAPER & FOUNTAIN PEN COMPONENT ---
+    function StylusSketchPad({ questionId, initialDataUrl, initialVectors, onSaveSketch, onPreview }) {
+      const containerRef = useRef(null);
+      const canvasRef = useRef(null);
+      const ctxRef = useRef(null);
+      const viewportRef = useRef({ w: 680, h: 360, dpr: 1 });
+
+      // Vector strokes & camera state in refs for lock-60fps infinite canvas rendering
+      const strokesRef = useRef([]);
+      const activeStrokeRef = useRef(null);
+      const legacyBgUrlRef = useRef('');
+      const legacyImgRef = useRef(null);
+      const cameraRef = useRef({ x: 0, y: 0, zoom: 1 });
+      const undoStackRef = useRef([]);
+      const redoStackRef = useRef([]);
+      const loadedQIdRef = useRef(null);
+      const lastSavedSigRef = useRef('');
+      const lastPreviewUrlRef = useRef(initialDataUrl || '');
+      const rafIdRef = useRef(null);
+      const animRafRef = useRef(null);
+
+      // Pointer / Gesture / Palm Rejection state
+      const activeTouchesRef = useRef(new Map());
+      const drawingPointerIdRef = useRef(null);
+      const drawingPointerTypeRef = useRef(null);
+      const strokeStartTimeRef = useRef(0);
+      const hasRealPressureRef = useRef(false);
+      const smoothPtRef = useRef(null);
+      const lastSampleTimeRef = useRef(0);
+      const lastPressureRef = useRef(0.5);
+      const lastPenUpTimeRef = useRef(0);
+      const panStateRef = useRef(null); // { type: 'single', pointerId, lastX, lastY } | { type: 'pinch', lastMidX, lastMidY, lastDist }
+      const eraserStateRef = useRef({ active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] });
+      const spacePressedRef = useRef(false);
+
+      const [tool, setTool] = useState('fountain'); // 'fountain' | 'ballpoint' | 'highlighter' | 'eraser' | 'hand'
+      const [penColor, setPenColor] = useState('#D98218'); // Warm amber/gold ink matching video
+      const [hlColor, setHlColor] = useState('#FACC15');
+      const [nibSizeKey, setNibSizeKey] = useState('M'); // 'S' | 'M' | 'L'
       const [penOnly, setPenOnly] = useState(() => {
-        try { return localStorage.getItem('eduquiz_dls_pen_only') === 'true'; } catch (e) { return false; }
+        try {
+          const saved = localStorage.getItem('eduquiz_dls_infinite_pen_only');
+          return saved === null ? true : saved === 'true';
+        } catch (e) { return true; }
       });
       const [paperBg, setPaperBg] = useState(() => {
-        try { return localStorage.getItem('eduquiz_dls_paper_bg') || 'dots'; } catch (e) { return 'dots'; }
+        try { return localStorage.getItem('eduquiz_dls_infinite_paper_bg') || 'grid'; } catch (e) { return 'grid'; }
       });
       const [expanded, setExpanded] = useState(false);
+      const [zoomPct, setZoomPct] = useState(100);
       const [undoCount, setUndoCount] = useState(0);
-      const [hasInk, setHasInk] = useState(Boolean(initialDataUrl));
+      const [redoCount, setRedoCount] = useState(0);
+      const [strokeCount, setStrokeCount] = useState(() => (initialVectors?.strokes?.length || 0));
+      const [hasInk, setHasInk] = useState(() => Boolean(initialDataUrl || initialVectors?.strokes?.length));
       const [stylusDetected, setStylusDetected] = useState(false);
+      const [isDraggingPan, setIsDraggingPan] = useState(false);
 
-      const INK_COLORS = [
-        { hex: '#1E293B', label: 'Đen mực' },
-        { hex: '#007AFF', label: 'Xanh dương' },
-        { hex: '#DC2626', label: 'Đỏ nổi bật' },
-        { hex: '#15803D', label: 'Xanh lá' }
+      const PEN_COLORS = [
+        { hex: '#D98218', label: 'Vàng hổ phách' },
+        { hex: '#1C1C1E', label: 'Đen mực' },
+        { hex: '#0066CC', label: 'Xanh mực máy' },
+        { hex: '#D93025', label: 'Đỏ son' },
+        { hex: '#1E8E3E', label: 'Xanh rừng' }
       ];
+      const HL_COLORS = [
+        { hex: '#FACC15', label: 'Vàng nhớ' },
+        { hex: '#4ADE80', label: 'Xanh lá nhớ' },
+        { hex: '#60A5FA', label: 'Xanh biển nhớ' },
+        { hex: '#FB7185', label: 'Hồng nhớ' },
+        { hex: '#FDBA74', label: 'Cam nhớ' }
+      ];
+      const NIB_SIZES = [
+        { key: 'S', v: 2.2, dot: 4 },
+        { key: 'M', v: 3.4, dot: 6 },
+        { key: 'L', v: 5.2, dot: 8 }
+      ];
+      const currentSize = (NIB_SIZES.find(s => s.key === nibSizeKey) || NIB_SIZES[1]).v;
+      const activeColor = tool === 'highlighter' ? hlColor : penColor;
+      const activeSwatches = tool === 'highlighter' ? HL_COLORS : PEN_COLORS;
 
+      const toolRef = useRef(tool);
+      const penColorRef = useRef(penColor);
+      const hlColorRef = useRef(hlColor);
+      const sizeRef = useRef(currentSize);
+      const penOnlyRef = useRef(penOnly);
+      const paperBgRef = useRef(paperBg);
+      const onSaveRef = useRef(onSaveSketch);
+
+      useEffect(() => { toolRef.current = tool; }, [tool]);
+      useEffect(() => { penColorRef.current = penColor; }, [penColor]);
+      useEffect(() => { hlColorRef.current = hlColor; }, [hlColor]);
+      useEffect(() => { sizeRef.current = currentSize; }, [currentSize]);
       useEffect(() => {
-        try { localStorage.setItem('eduquiz_dls_pen_only', String(penOnly)); } catch (e) {}
+        penOnlyRef.current = penOnly;
+        try { localStorage.setItem('eduquiz_dls_infinite_pen_only', String(penOnly)); } catch (e) {}
       }, [penOnly]);
-
       useEffect(() => {
-        try { localStorage.setItem('eduquiz_dls_paper_bg', paperBg); } catch (e) {}
+        paperBgRef.current = paperBg;
+        try { localStorage.setItem('eduquiz_dls_infinite_paper_bg', paperBg); } catch (e) {}
+        scheduleRender();
       }, [paperBg]);
+      useEffect(() => { onSaveRef.current = onSaveSketch; }, [onSaveSketch]);
 
-      // Load saved sketch when switching question or receiving cloud hydration
-      useEffect(() => {
+      const computeDataSig = (vecs, dataUrl) => {
+        if (vecs && typeof vecs === 'object') {
+          const arr = Array.isArray(vecs.strokes) ? vecs.strokes : [];
+          const last = arr[arr.length - 1];
+          const lastSig = last ? `${last.id}:${last.pts?.length || 0}` : '';
+          return `v:${arr.length}:${lastSig}:${vecs.legacyBg ? vecs.legacyBg.length : 0}`;
+        }
+        return `r:${dataUrl ? dataUrl.length : 0}`;
+      };
+
+      const renderCanvas = () => {
+        rafIdRef.current = null;
         const canvas = canvasRef.current;
         if (!canvas) return;
-        const ctx = canvas.getContext('2d');
+        const ctx = ctxRef.current || canvas.getContext('2d');
+        ctxRef.current = ctx;
+        const { w, h, dpr } = viewportRef.current;
+        if (w <= 0 || h <= 0) return;
+
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const cam = cameraRef.current;
+        InfiniteInkEngine.drawInfinitePaper(ctx, w, h, cam, paperBgRef.current);
+
+        // World-space viewport culling bounds
+        const visMinX = (0 - cam.x) / cam.zoom - 40;
+        const visMaxX = (w - cam.x) / cam.zoom + 40;
+        const visMinY = (0 - cam.y) / cam.zoom - 40;
+        const visMaxY = (h - cam.y) / cam.zoom + 40;
+
+        ctx.save();
+        ctx.translate(cam.x, cam.y);
+        ctx.scale(cam.zoom, cam.zoom);
+
+        // Legacy raster PNG sketch layer (if upgrading pre-existing question sketch)
+        const legImg = legacyImgRef.current;
+        if (legImg && legImg.complete && legImg.naturalWidth > 0) {
+          const r = InfiniteInkEngine.LEGACY_RECT;
+          ctx.drawImage(legImg, r.x, r.y, r.w, r.h);
+        }
+
+        const strokes = strokesRef.current;
+        // Pass 1: Highlighters beneath ink so ink stays razor sharp
+        for (let i = 0; i < strokes.length; i++) {
+          const s = strokes[i];
+          if (s.tool !== 'highlighter') continue;
+          const bb = InfiniteInkEngine.ensureCached(s)._bbox;
+          if (bb && (bb.maxX < visMinX || bb.minX > visMaxX || bb.maxY < visMinY || bb.minY > visMaxY)) continue;
+          InfiniteInkEngine.drawStroke(ctx, s, false);
+        }
+        if (activeStrokeRef.current && activeStrokeRef.current.tool === 'highlighter') {
+          InfiniteInkEngine.drawStroke(ctx, activeStrokeRef.current, true);
+        }
+
+        // Pass 2: Fountain pen & Ballpoint strokes
+        for (let i = 0; i < strokes.length; i++) {
+          const s = strokes[i];
+          if (s.tool === 'highlighter') continue;
+          const bb = InfiniteInkEngine.ensureCached(s)._bbox;
+          if (bb && (bb.maxX < visMinX || bb.minX > visMaxX || bb.maxY < visMinY || bb.minY > visMaxY)) continue;
+          InfiniteInkEngine.drawStroke(ctx, s, false);
+        }
+        if (activeStrokeRef.current && activeStrokeRef.current.tool !== 'highlighter') {
+          InfiniteInkEngine.drawStroke(ctx, activeStrokeRef.current, true);
+        }
+
+        // Eraser visual feedback ring & trail
+        const er = eraserStateRef.current;
+        if (er.active && er.lastWorld) {
+          const erR = Math.max(8, sizeRef.current * 2.8) / Math.sqrt(cam.zoom);
+          if (er.trail.length > 1) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(239, 68, 68, 0.28)';
+            ctx.lineWidth = erR * 1.4;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            ctx.moveTo(er.trail[0].x, er.trail[0].y);
+            for (let i = 1; i < er.trail.length; i++) ctx.lineTo(er.trail[i].x, er.trail[i].y);
+            ctx.stroke();
+            ctx.restore();
+          }
+          ctx.save();
+          ctx.strokeStyle = 'rgba(220, 38, 38, 0.72)';
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+          ctx.lineWidth = 1.5 / cam.zoom;
+          ctx.beginPath();
+          ctx.arc(er.lastWorld.x, er.lastWorld.y, erR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.restore();
+        ctx.restore();
+      };
+
+      const scheduleRender = () => {
+        if (rafIdRef.current !== null) return;
+        rafIdRef.current = window.requestAnimationFrame(renderCanvas);
+      };
+
+      const syncCanvasSize = () => {
+        const canvas = canvasRef.current;
+        const container = containerRef.current;
+        if (!canvas || !container) return;
+        const rect = container.getBoundingClientRect();
+        const w = Math.max(1, Math.round(rect.width));
+        const h = Math.max(1, Math.round(rect.height));
+        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+        viewportRef.current = { w, h, dpr };
+        const targetW = Math.round(w * dpr);
+        const targetH = Math.round(h * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        renderCanvas();
+      };
+
+      // High-DPI ResizeObserver (ensures expand/collapse NEVER stretches strokes)
+      useEffect(() => {
+        syncCanvasSize();
+        const container = containerRef.current;
+        if (!container) return;
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined') {
+          ro = new ResizeObserver(() => syncCanvasSize());
+          ro.observe(container);
+        }
+        window.addEventListener('resize', syncCanvasSize);
+        return () => {
+          if (ro) ro.disconnect();
+          window.removeEventListener('resize', syncCanvasSize);
+          if (rafIdRef.current !== null) {
+            window.cancelAnimationFrame(rafIdRef.current);
+            rafIdRef.current = null;
+          }
+          if (animRafRef.current !== null) {
+            window.cancelAnimationFrame(animRafRef.current);
+            animRafRef.current = null;
+          }
+        };
+      }, []);
+
+      useEffect(() => {
+        const t = setTimeout(syncCanvasSize, 20);
+        return () => clearTimeout(t);
+      }, [expanded]);
+
+      // Load saved vector strokes or legacy raster sketch when switching question or cloud hydrating
+      useEffect(() => {
         const qChanged = loadedQIdRef.current !== questionId;
-        if (!qChanged && (initialDataUrl || '') === lastSavedUrlRef.current) return;
+        const incomingSig = computeDataSig(initialVectors, initialDataUrl);
+        if (!qChanged && incomingSig === lastSavedSigRef.current) return;
 
         loadedQIdRef.current = questionId;
-        lastSavedUrlRef.current = initialDataUrl || '';
-        undoStackRef.current = [];
-        setUndoCount(0);
-        ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+        lastSavedSigRef.current = incomingSig;
 
-        if (initialDataUrl) {
-          setHasInk(true);
+        // Cancel any in-progress gesture cleanly
+        activeStrokeRef.current = null;
+        drawingPointerIdRef.current = null;
+        drawingPointerTypeRef.current = null;
+        panStateRef.current = null;
+        eraserStateRef.current = { active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] };
+        activeTouchesRef.current.clear();
+
+        if (qChanged) {
+          undoStackRef.current = [];
+          redoStackRef.current = [];
+          setUndoCount(0);
+          setRedoCount(0);
+        }
+
+        let loadedStrokes = [];
+        let loadedLegacyUrl = '';
+        let loadedCam = { x: 0, y: 0, zoom: 1 };
+
+        if (initialVectors && typeof initialVectors === 'object') {
+          if (Array.isArray(initialVectors.strokes)) {
+            loadedStrokes = initialVectors.strokes
+              .filter(s => s && Array.isArray(s.pts) && s.pts.length >= 3)
+              .map(s => ({
+                id: s.id || ('s_' + Math.random().toString(36).slice(2, 8)),
+                tool: s.tool || 'fountain',
+                color: s.color || '#D98218',
+                size: typeof s.size === 'number' ? s.size : 3.4,
+                pts: s.pts.slice()
+              }));
+          }
+          if (typeof initialVectors.legacyBg === 'string' && initialVectors.legacyBg) {
+            loadedLegacyUrl = initialVectors.legacyBg;
+          }
+          if (initialVectors.camera && typeof initialVectors.camera.zoom === 'number') {
+            loadedCam = {
+              x: Number.isFinite(initialVectors.camera.x) ? initialVectors.camera.x : 0,
+              y: Number.isFinite(initialVectors.camera.y) ? initialVectors.camera.y : 0,
+              zoom: InfiniteInkEngine.clamp(initialVectors.camera.zoom, 0.4, 3.0)
+            };
+          }
+        } else if (initialDataUrl) {
+          // Backward compatibility: pre-existing raster PNG sketch becomes background layer on infinite paper
+          loadedLegacyUrl = initialDataUrl;
+        }
+
+        strokesRef.current = loadedStrokes;
+        legacyBgUrlRef.current = loadedLegacyUrl;
+        lastPreviewUrlRef.current = initialDataUrl || '';
+        cameraRef.current = loadedCam;
+        setZoomPct(Math.round(loadedCam.zoom * 100));
+        setStrokeCount(loadedStrokes.length);
+        setHasInk(Boolean(loadedStrokes.length > 0 || loadedLegacyUrl));
+
+        if (loadedLegacyUrl) {
           const img = new Image();
           img.onload = () => {
             if (loadedQIdRef.current !== questionId) return;
-            ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
-            ctx.drawImage(img, 0, 0, CANVAS_W, CANVAS_H);
+            legacyImgRef.current = img;
+            scheduleRender();
           };
-          img.src = initialDataUrl;
+          img.src = loadedLegacyUrl;
         } else {
-          setHasInk(false);
+          legacyImgRef.current = null;
         }
-      }, [questionId, initialDataUrl]);
 
-      // iPad Safari: prevent page scroll when Apple Pencil touches canvas in penOnly mode
+        scheduleRender();
+      }, [questionId, initialVectors, initialDataUrl]);
+
+      const pushUndoSnapshot = () => {
+        undoStackRef.current.push({
+          strokes: strokesRef.current.slice(),
+          legacyBg: legacyBgUrlRef.current
+        });
+        if (undoStackRef.current.length > 50) undoStackRef.current.shift();
+        redoStackRef.current = [];
+        setUndoCount(undoStackRef.current.length);
+        setRedoCount(0);
+      };
+
+      const persistSketch = () => {
+        const strokes = strokesRef.current;
+        const legUrl = legacyBgUrlRef.current;
+        const hasAny = strokes.length > 0 || Boolean(legUrl);
+        setStrokeCount(strokes.length);
+        setHasInk(hasAny);
+
+        if (!hasAny) {
+          lastPreviewUrlRef.current = '';
+          lastSavedSigRef.current = computeDataSig(null, '');
+          onSaveRef.current({ sketch: '', sketchVectors: null });
+          return;
+        }
+
+        const serialized = InfiniteInkEngine.serializeStrokes(strokes);
+        const cam = cameraRef.current;
+        const vecPayload = {
+          v: 1,
+          strokes: serialized,
+          camera: {
+            x: InfiniteInkEngine.round1(cam.x),
+            y: InfiniteInkEngine.round1(cam.y),
+            zoom: InfiniteInkEngine.round2(cam.zoom)
+          }
+        };
+        if (legUrl) vecPayload.legacyBg = legUrl;
+
+        const previewPng = InfiniteInkEngine.renderPreviewPng(strokes, legacyImgRef.current, paperBgRef.current);
+        lastPreviewUrlRef.current = previewPng || legUrl || '';
+        lastSavedSigRef.current = computeDataSig(vecPayload, lastPreviewUrlRef.current);
+        onSaveRef.current({
+          sketch: lastPreviewUrlRef.current,
+          sketchVectors: vecPayload
+        });
+      };
+
+      const animateCameraTo = (targetCam) => {
+        if (animRafRef.current !== null) {
+          window.cancelAnimationFrame(animRafRef.current);
+          animRafRef.current = null;
+        }
+        const start = { ...cameraRef.current };
+        const end = {
+          x: targetCam.x,
+          y: targetCam.y,
+          zoom: InfiniteInkEngine.clamp(targetCam.zoom, 0.4, 3.0)
+        };
+        const t0 = performance.now();
+        const DUR = 180;
+        const step = (now) => {
+          const p = Math.min(1, (now - t0) / DUR);
+          const ease = 1 - Math.pow(1 - p, 3);
+          cameraRef.current = {
+            x: start.x + (end.x - start.x) * ease,
+            y: start.y + (end.y - start.y) * ease,
+            zoom: start.zoom + (end.zoom - start.zoom) * ease
+          };
+          setZoomPct(Math.round(cameraRef.current.zoom * 100));
+          renderCanvas();
+          if (p < 1) {
+            animRafRef.current = window.requestAnimationFrame(step);
+          } else {
+            animRafRef.current = null;
+          }
+        };
+        animRafRef.current = window.requestAnimationFrame(step);
+      };
+
+      const zoomAtPoint = (factor, screenX, screenY) => {
+        const cam = cameraRef.current;
+        const nextZoom = InfiniteInkEngine.clamp(cam.zoom * factor, 0.4, 3.0);
+        if (Math.abs(nextZoom - cam.zoom) < 0.0005) return;
+        const wx = (screenX - cam.x) / cam.zoom;
+        const wy = (screenY - cam.y) / cam.zoom;
+        cameraRef.current = {
+          x: screenX - wx * nextZoom,
+          y: screenY - wy * nextZoom,
+          zoom: nextZoom
+        };
+        setZoomPct(Math.round(nextZoom * 100));
+        scheduleRender();
+      };
+
+      const handleZoomStep = (deltaFactor) => {
+        const { w, h } = viewportRef.current;
+        const cam = cameraRef.current;
+        const targetZoom = InfiniteInkEngine.clamp(Math.round((cam.zoom * deltaFactor) * 20) / 20, 0.4, 3.0);
+        const cx = w * 0.5, cy = h * 0.5;
+        const wx = (cx - cam.x) / cam.zoom;
+        const wy = (cy - cam.y) / cam.zoom;
+        animateCameraTo({ x: cx - wx * targetZoom, y: cy - wy * targetZoom, zoom: targetZoom });
+        SoundFX.tick();
+      };
+
+      const handleResetZoom100 = () => {
+        const { w, h } = viewportRef.current;
+        const cam = cameraRef.current;
+        const cx = w * 0.5, cy = h * 0.5;
+        const wx = (cx - cam.x) / cam.zoom;
+        const wy = (cy - cam.y) / cam.zoom;
+        animateCameraTo({ x: cx - wx, y: cy - wy, zoom: 1.0 });
+        SoundFX.tick();
+      };
+
+      const handleRecenter = () => {
+        const { w, h } = viewportRef.current;
+        const bounds = InfiniteInkEngine.getContentBounds(strokesRef.current, Boolean(legacyBgUrlRef.current));
+        SoundFX.tick();
+        if (!bounds) {
+          animateCameraTo({ x: 0, y: 0, zoom: 1.0 });
+          return;
+        }
+        const topSafe = 60;
+        const sidePad = 36;
+        const bottomSafe = 44;
+        const availW = Math.max(120, w - sidePad * 2);
+        const availH = Math.max(100, h - topSafe - bottomSafe);
+        const contentW = Math.max(40, bounds.maxX - bounds.minX);
+        const contentH = Math.max(40, bounds.maxY - bounds.minY);
+        const fitZoom = InfiniteInkEngine.clamp(Math.min(availW / contentW, availH / contentH), 0.4, 1.25);
+        const midX = (bounds.minX + bounds.maxX) * 0.5;
+        const midY = (bounds.minY + bounds.maxY) * 0.5;
+        const targetCx = w * 0.5;
+        const targetCy = topSafe + availH * 0.5;
+        animateCameraTo({
+          x: targetCx - midX * fitZoom,
+          y: targetCy - midY * fitZoom,
+          zoom: fitZoom
+        });
+      };
+
+      const handleUndo = () => {
+        if (undoStackRef.current.length === 0) return;
+        redoStackRef.current.push({
+          strokes: strokesRef.current.slice(),
+          legacyBg: legacyBgUrlRef.current
+        });
+        const prev = undoStackRef.current.pop();
+        strokesRef.current = prev.strokes;
+        legacyBgUrlRef.current = prev.legacyBg || '';
+        if (!legacyBgUrlRef.current) {
+          legacyImgRef.current = null;
+        } else if (!legacyImgRef.current || legacyImgRef.current.src !== legacyBgUrlRef.current) {
+          const img = new Image();
+          img.onload = () => scheduleRender();
+          img.src = legacyBgUrlRef.current;
+          legacyImgRef.current = img;
+        }
+        setUndoCount(undoStackRef.current.length);
+        setRedoCount(redoStackRef.current.length);
+        SoundFX.tick();
+        scheduleRender();
+        persistSketch();
+      };
+
+      const handleRedo = () => {
+        if (redoStackRef.current.length === 0) return;
+        undoStackRef.current.push({
+          strokes: strokesRef.current.slice(),
+          legacyBg: legacyBgUrlRef.current
+        });
+        const next = redoStackRef.current.pop();
+        strokesRef.current = next.strokes;
+        legacyBgUrlRef.current = next.legacyBg || '';
+        if (!legacyBgUrlRef.current) {
+          legacyImgRef.current = null;
+        } else if (!legacyImgRef.current || legacyImgRef.current.src !== legacyBgUrlRef.current) {
+          const img = new Image();
+          img.onload = () => scheduleRender();
+          img.src = legacyBgUrlRef.current;
+          legacyImgRef.current = img;
+        }
+        setUndoCount(undoStackRef.current.length);
+        setRedoCount(redoStackRef.current.length);
+        SoundFX.tick();
+        scheduleRender();
+        persistSketch();
+      };
+
+      const handleClear = () => {
+        if (strokesRef.current.length === 0 && !legacyBgUrlRef.current) return;
+        if (!window.confirm('Xóa toàn bộ nét viết tay trên trang giấy vô hạn của câu này?')) return;
+        pushUndoSnapshot();
+        strokesRef.current = [];
+        legacyBgUrlRef.current = '';
+        legacyImgRef.current = null;
+        SoundFX.tick();
+        scheduleRender();
+        persistSketch();
+      };
+
+      // Prevent Safari page scroll / browser pinch-zoom inside the infinite canvas + handle Ctrl/trackpad zoom
       useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
-        const handleTouch = (e) => {
-          if (!penOnly) {
+        const preventTouch = (e) => { e.preventDefault(); };
+        const preventGesture = (e) => { e.preventDefault(); };
+        const handleWheel = (e) => {
+          if (e.ctrlKey || e.metaKey) {
             e.preventDefault();
-            return;
-          }
-          if (e.touches && Array.from(e.touches).some(t => t.touchType === 'stylus')) {
+            const rect = canvas.getBoundingClientRect();
+            const sx = e.clientX - rect.left;
+            const sy = e.clientY - rect.top;
+            const factor = Math.exp(-e.deltaY * 0.0045);
+            zoomAtPoint(factor, sx, sy);
+          } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.2) {
             e.preventDefault();
+            cameraRef.current = {
+              ...cameraRef.current,
+              x: cameraRef.current.x - e.deltaX,
+              y: cameraRef.current.y - e.deltaY
+            };
+            scheduleRender();
           }
         };
-        canvas.addEventListener('touchstart', handleTouch, { passive: false });
-        canvas.addEventListener('touchmove', handleTouch, { passive: false });
+        canvas.addEventListener('touchstart', preventTouch, { passive: false });
+        canvas.addEventListener('touchmove', preventTouch, { passive: false });
+        canvas.addEventListener('gesturestart', preventGesture, { passive: false });
+        canvas.addEventListener('gesturechange', preventGesture, { passive: false });
+        canvas.addEventListener('wheel', handleWheel, { passive: false });
         return () => {
-          canvas.removeEventListener('touchstart', handleTouch);
-          canvas.removeEventListener('touchmove', handleTouch);
+          canvas.removeEventListener('touchstart', preventTouch);
+          canvas.removeEventListener('touchmove', preventTouch);
+          canvas.removeEventListener('gesturestart', preventGesture);
+          canvas.removeEventListener('gesturechange', preventGesture);
+          canvas.removeEventListener('wheel', handleWheel);
         };
-      }, [penOnly]);
+      }, []);
 
-      const getCanvasPoint = (e) => {
-        const canvas = canvasRef.current;
-        const rect = canvas.getBoundingClientRect();
+      // Safe Undo/Redo (Ctrl/Cmd+Z) & Space-to-pan on desktop
+      useEffect(() => {
+        const onKeyDown = (e) => {
+          const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+          if (e.code === 'Space' && !e.repeat) {
+            spacePressedRef.current = true;
+            setIsDraggingPan(true);
+          }
+          if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+            const k = e.key.toLowerCase();
+            if (k === 'z' && !e.shiftKey) {
+              if (undoStackRef.current.length > 0) {
+                e.preventDefault();
+                handleUndo();
+              }
+            } else if ((k === 'z' && e.shiftKey) || k === 'y') {
+              if (redoStackRef.current.length > 0) {
+                e.preventDefault();
+                handleRedo();
+              }
+            }
+          }
+        };
+        const onKeyUp = (e) => {
+          if (e.code === 'Space') {
+            spacePressedRef.current = false;
+            setIsDraggingPan(false);
+          }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        window.addEventListener('keyup', onKeyUp);
+        return () => {
+          window.removeEventListener('keydown', onKeyDown);
+          window.removeEventListener('keyup', onKeyUp);
+        };
+      }, []);
+
+      const screenToWorld = (sx, sy) => {
+        const cam = cameraRef.current;
         return {
-          x: (e.clientX - rect.left) * (CANVAS_W / rect.width),
-          y: (e.clientY - rect.top) * (CANVAS_H / rect.height)
+          x: (sx - cam.x) / cam.zoom,
+          y: (sy - cam.y) / cam.zoom
         };
       };
 
-      const pushUndoSnapshot = () => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-        try {
-          const snap = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H);
-          undoStackRef.current.push(snap);
-          if (undoStackRef.current.length > 20) undoStackRef.current.shift();
-          setUndoCount(undoStackRef.current.length);
-        } catch (err) {}
+      const getLocalScreenPt = (e) => {
+        const rect = canvasRef.current.getBoundingClientRect();
+        return { x: e.clientX - rect.left, y: e.clientY - rect.top };
       };
 
-      const isCanvasBlank = (canvas) => {
-        const ctx = canvas.getContext('2d');
-        const data = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H).data;
-        for (let i = 3; i < data.length; i += 16) {
-          if (data[i] !== 0) return false;
+      const runEraserSegment = (wPrev, wCurr) => {
+        const er = eraserStateRef.current;
+        const erR = Math.max(8, sizeRef.current * 2.8) / Math.sqrt(cameraRef.current.zoom);
+        const list = strokesRef.current;
+        let hitAny = false;
+        const kept = [];
+        for (let i = 0; i < list.length; i++) {
+          if (InfiniteInkEngine.hitTestStroke(list[i], wPrev.x, wPrev.y, wCurr.x, wCurr.y, erR)) {
+            hitAny = true;
+          } else {
+            kept.push(list[i]);
+          }
         }
-        return true;
+        if (hitAny) {
+          if (!er.didErase) {
+            pushUndoSnapshot();
+            er.didErase = true;
+          }
+          strokesRef.current = kept;
+          setStrokeCount(kept.length);
+          setHasInk(Boolean(kept.length > 0 || legacyBgUrlRef.current));
+        }
       };
 
-      const persistCanvas = () => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        if (isCanvasBlank(canvas)) {
-          lastSavedUrlRef.current = '';
-          setHasInk(false);
-          onSaveSketch('');
+      const startDrawingStroke = (e, screenPt) => {
+        const worldPt = screenToWorld(screenPt.x, screenPt.y);
+        const activeT = toolRef.current;
+        const isPen = e.pointerType === 'pen';
+        const hasPressure = isPen && typeof e.pressure === 'number' && e.pressure > 0 && Math.abs(e.pressure - 0.5) > 0.015;
+        hasRealPressureRef.current = hasPressure;
+        const initP = hasPressure
+          ? InfiniteInkEngine.clamp(0.14 + e.pressure * 0.9, 0.12, 1.0)
+          : 0.56;
+
+        drawingPointerIdRef.current = e.pointerId;
+        drawingPointerTypeRef.current = e.pointerType;
+        strokeStartTimeRef.current = performance.now();
+        smoothPtRef.current = { x: worldPt.x, y: worldPt.y };
+        lastSampleTimeRef.current = e.timeStamp || performance.now();
+        lastPressureRef.current = initP;
+
+        if (activeT === 'eraser') {
+          eraserStateRef.current = {
+            active: true,
+            pointerId: e.pointerId,
+            lastWorld: worldPt,
+            didErase: false,
+            trail: [worldPt]
+          };
+          runEraserSegment(worldPt, worldPt);
+          scheduleRender();
+          return;
+        }
+
+        const strokeTool = (activeT === 'highlighter' || activeT === 'ballpoint') ? activeT : 'fountain';
+        const strokeColor = strokeTool === 'highlighter' ? hlColorRef.current : penColorRef.current;
+        activeStrokeRef.current = {
+          id: 's_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+          tool: strokeTool,
+          color: strokeColor,
+          size: sizeRef.current,
+          pts: [
+            InfiniteInkEngine.round1(worldPt.x),
+            InfiniteInkEngine.round1(worldPt.y),
+            InfiniteInkEngine.round2(initP)
+          ]
+        };
+        if (!hasInk) setHasInk(true);
+        scheduleRender();
+      };
+
+      const appendDrawingSample = (ev) => {
+        const stroke = activeStrokeRef.current;
+        if (!stroke) return;
+        const screenPt = getLocalScreenPt(ev);
+        const rawWorld = screenToWorld(screenPt.x, screenPt.y);
+        const prevSmooth = smoothPtRef.current || rawWorld;
+
+        // Streamline filter: silky cursive curves on Apple Pencil & mouse
+        const streamline = stroke.tool === 'fountain' ? 0.36 : 0.28;
+        const sx = prevSmooth.x + (rawWorld.x - prevSmooth.x) * (1 - streamline);
+        const sy = prevSmooth.y + (rawWorld.y - prevSmooth.y) * (1 - streamline);
+
+        const dist = Math.hypot(sx - prevSmooth.x, sy - prevSmooth.y);
+        const minDist = 0.65 / Math.max(0.6, cameraRef.current.zoom);
+        if (dist < minDist) return;
+
+        const nowT = ev.timeStamp || performance.now();
+        const dt = Math.max(3, nowT - lastSampleTimeRef.current);
+
+        let nextP;
+        if (ev.pointerType === 'pen' && typeof ev.pressure === 'number' && ev.pressure > 0 && Math.abs(ev.pressure - 0.5) > 0.015) {
+          hasRealPressureRef.current = true;
+        }
+
+        if (hasRealPressureRef.current && ev.pointerType === 'pen' && ev.pressure > 0) {
+          const targetP = InfiniteInkEngine.clamp(0.12 + ev.pressure * 0.92, 0.1, 1.0);
+          nextP = lastPressureRef.current * 0.58 + targetP * 0.42;
         } else {
-          const dataUrl = canvas.toDataURL('image/png');
-          lastSavedUrlRef.current = dataUrl;
-          setHasInk(true);
-          onSaveSketch(dataUrl);
+          // Velocity-driven natural fountain pen pressure simulation (mouse / touch / flat-pressure stylus)
+          const speed = dist / dt; // world px per ms
+          const targetP = 0.22 + 0.58 / (1 + Math.pow(speed / 0.55, 1.35));
+          nextP = lastPressureRef.current * 0.68 + targetP * 0.32;
         }
+
+        smoothPtRef.current = { x: sx, y: sy };
+        lastSampleTimeRef.current = nowT;
+        lastPressureRef.current = nextP;
+
+        stroke.pts.push(
+          InfiniteInkEngine.round1(sx),
+          InfiniteInkEngine.round1(sy),
+          InfiniteInkEngine.round2(nextP)
+        );
+      };
+
+      const initTwoFingerPinch = () => {
+        const vals = Array.from(activeTouchesRef.current.values());
+        if (vals.length < 2) return;
+        const p1 = vals[0], p2 = vals[1];
+        panStateRef.current = {
+          type: 'pinch',
+          lastMidX: (p1.x + p2.x) * 0.5,
+          lastMidY: (p1.y + p2.y) * 0.5,
+          lastDist: Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y))
+        };
       };
 
       const handlePointerDown = (e) => {
         if (e.pointerType === 'pen') setStylusDetected(true);
-        if (penOnly && e.pointerType === 'touch') return;
-        if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+        const screenPt = getLocalScreenPt(e);
 
-        e.preventDefault();
+        // Palm rejection: while Apple Pencil is actively writing or just lifted, ignore stray palm touches
+        if (e.pointerType === 'touch') {
+          if (drawingPointerTypeRef.current === 'pen' && drawingPointerIdRef.current !== null) return;
+          if (performance.now() - lastPenUpTimeRef.current < 180) return;
+        }
+
         const canvas = canvasRef.current;
         if (!canvas) return;
+        e.preventDefault();
         try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
 
-        pushUndoSnapshot();
-        if (tool !== 'eraser' && !hasInk) setHasInk(true);
-        isDrawingRef.current = true;
-        activePointerIdRef.current = e.pointerId;
-        const pt = getCanvasPoint(e);
-        lastPointRef.current = pt;
-        lastMidRef.current = pt;
+        // --- TOUCH GESTURE ROUTING (iPad / Tablet / Phone) ---
+        if (e.pointerType === 'touch') {
+          activeTouchesRef.current.set(e.pointerId, screenPt);
 
-        // Draw initial dot for taps/periods
-        const ctx = canvas.getContext('2d');
-        const pressure = (e.pointerType === 'pen' && e.pressure > 0) ? e.pressure : 0.5;
-        ctx.save();
-        if (tool === 'eraser') {
-          ctx.globalCompositeOperation = 'destination-out';
-          ctx.fillStyle = 'rgba(0,0,0,1)';
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, strokeSize * 2.5, 0, Math.PI * 2);
-          ctx.fill();
-        } else if (tool === 'highlighter') {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.globalAlpha = 0.32;
-          ctx.fillStyle = '#FACC15';
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, strokeSize * 2.6, 0, Math.PI * 2);
-          ctx.fill();
-        } else {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.fillStyle = color;
-          const r = Math.max(1.2, strokeSize * (0.65 + pressure * 0.7) * 0.5);
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-          ctx.fill();
+          // 2+ fingers => always pan + pinch zoom (and discard accidental tiny 1-finger stroke just started)
+          if (activeTouchesRef.current.size >= 2) {
+            if (drawingPointerTypeRef.current === 'touch' && drawingPointerIdRef.current !== null) {
+              if (performance.now() - strokeStartTimeRef.current < 220) {
+                activeStrokeRef.current = null;
+                eraserStateRef.current = { active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] };
+              } else if (activeStrokeRef.current) {
+                pushUndoSnapshot();
+                const done = activeStrokeRef.current;
+                InfiniteInkEngine.ensureCached(done);
+                strokesRef.current = [...strokesRef.current, done];
+                activeStrokeRef.current = null;
+                persistSketch();
+              }
+              drawingPointerIdRef.current = null;
+              drawingPointerTypeRef.current = null;
+            }
+            initTwoFingerPinch();
+            setIsDraggingPan(true);
+            scheduleRender();
+            return;
+          }
+
+          // 1 finger: pan if Chỉ bút is ON or Hand tool is active; draw if Chỉ bút is OFF
+          if (penOnlyRef.current || toolRef.current === 'hand') {
+            panStateRef.current = {
+              type: 'single',
+              pointerId: e.pointerId,
+              lastX: screenPt.x,
+              lastY: screenPt.y
+            };
+            setIsDraggingPan(true);
+            return;
+          }
+
+          startDrawingStroke(e, screenPt);
+          return;
         }
-        ctx.restore();
+
+        // --- APPLE PENCIL / STYLUS ROUTING ---
+        if (e.pointerType === 'pen') {
+          // Cancel any active touch pan when Apple Pencil touches down
+          panStateRef.current = null;
+          activeTouchesRef.current.clear();
+          if (toolRef.current === 'hand') {
+            panStateRef.current = {
+              type: 'single',
+              pointerId: e.pointerId,
+              lastX: screenPt.x,
+              lastY: screenPt.y
+            };
+            setIsDraggingPan(true);
+            return;
+          }
+          startDrawingStroke(e, screenPt);
+          return;
+        }
+
+        // --- DESKTOP MOUSE ROUTING ---
+        if (e.button === 1 || (e.button === 0 && (toolRef.current === 'hand' || spacePressedRef.current))) {
+          panStateRef.current = {
+            type: 'single',
+            pointerId: e.pointerId,
+            lastX: screenPt.x,
+            lastY: screenPt.y
+          };
+          setIsDraggingPan(true);
+          return;
+        }
+        if (e.button !== 0) return;
+
+        startDrawingStroke(e, screenPt);
       };
 
       const handlePointerMove = (e) => {
-        if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
-        if (penOnly && e.pointerType === 'touch') return;
-        e.preventDefault();
+        const screenPt = getLocalScreenPt(e);
 
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const ctx = canvas.getContext('2d');
-        const pt = getCanvasPoint(e);
-        const prev = lastPointRef.current || pt;
-        const prevMid = lastMidRef.current || prev;
-        const mid = { x: (prev.x + pt.x) / 2, y: (prev.y + pt.y) / 2 };
-        const pressure = (e.pointerType === 'pen' && e.pressure > 0) ? e.pressure : 0.5;
-
-        ctx.save();
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        if (tool === 'eraser') {
-          ctx.globalCompositeOperation = 'destination-out';
-          ctx.strokeStyle = 'rgba(0,0,0,1)';
-          ctx.lineWidth = strokeSize * 5;
-        } else if (tool === 'highlighter') {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.globalAlpha = 0.28;
-          ctx.strokeStyle = '#FACC15';
-          ctx.lineWidth = strokeSize * 5.2;
-        } else {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.strokeStyle = color;
-          ctx.lineWidth = Math.max(1.8, strokeSize * (0.65 + pressure * 0.7));
+        if (e.pointerType === 'touch') {
+          if (drawingPointerTypeRef.current === 'pen' && drawingPointerIdRef.current !== null) return;
+          if (activeTouchesRef.current.has(e.pointerId)) {
+            activeTouchesRef.current.set(e.pointerId, screenPt);
+          }
+          // 2-finger pinch + pan
+          if (panStateRef.current && panStateRef.current.type === 'pinch' && activeTouchesRef.current.size >= 2) {
+            e.preventDefault();
+            const vals = Array.from(activeTouchesRef.current.values());
+            const p1 = vals[0], p2 = vals[1];
+            const midX = (p1.x + p2.x) * 0.5;
+            const midY = (p1.y + p2.y) * 0.5;
+            const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+            const ps = panStateRef.current;
+            const scale = dist / Math.max(10, ps.lastDist);
+            const cam = cameraRef.current;
+            const nextZoom = InfiniteInkEngine.clamp(cam.zoom * scale, 0.4, 3.0);
+            const worldX = (ps.lastMidX - cam.x) / cam.zoom;
+            const worldY = (ps.lastMidY - cam.y) / cam.zoom;
+            cameraRef.current = {
+              x: midX - worldX * nextZoom,
+              y: midY - worldY * nextZoom,
+              zoom: nextZoom
+            };
+            ps.lastMidX = midX;
+            ps.lastMidY = midY;
+            ps.lastDist = dist;
+            setZoomPct(Math.round(nextZoom * 100));
+            scheduleRender();
+            return;
+          }
         }
 
-        ctx.beginPath();
-        ctx.moveTo(prevMid.x, prevMid.y);
-        ctx.quadraticCurveTo(prev.x, prev.y, mid.x, mid.y);
-        ctx.stroke();
-        ctx.restore();
+        // Single-pointer pan (1-finger pan in penOnly mode, Hand tool, Space+drag, or Middle mouse)
+        if (panStateRef.current && panStateRef.current.type === 'single' && panStateRef.current.pointerId === e.pointerId) {
+          e.preventDefault();
+          const dx = screenPt.x - panStateRef.current.lastX;
+          const dy = screenPt.y - panStateRef.current.lastY;
+          cameraRef.current = {
+            ...cameraRef.current,
+            x: cameraRef.current.x + dx,
+            y: cameraRef.current.y + dy
+          };
+          panStateRef.current.lastX = screenPt.x;
+          panStateRef.current.lastY = screenPt.y;
+          scheduleRender();
+          return;
+        }
 
-        lastPointRef.current = pt;
-        lastMidRef.current = mid;
+        // Active drawing or vector stroke erasing
+        if (drawingPointerIdRef.current !== e.pointerId) return;
+        e.preventDefault();
+
+        if (eraserStateRef.current.active && eraserStateRef.current.pointerId === e.pointerId) {
+          const er = eraserStateRef.current;
+          const coalesced = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
+          const samples = (coalesced && coalesced.length > 0) ? coalesced : [e];
+          for (let i = 0; i < samples.length; i++) {
+            const sp = getLocalScreenPt(samples[i]);
+            const wp = screenToWorld(sp.x, sp.y);
+            runEraserSegment(er.lastWorld || wp, wp);
+            er.lastWorld = wp;
+            er.trail.push(wp);
+            if (er.trail.length > 14) er.trail.shift();
+          }
+          scheduleRender();
+          return;
+        }
+
+        if (activeStrokeRef.current) {
+          const coalesced = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
+          const samples = (coalesced && coalesced.length > 0) ? coalesced : [e];
+          for (let i = 0; i < samples.length; i++) {
+            appendDrawingSample(samples[i]);
+          }
+          scheduleRender();
+        }
       };
 
       const handlePointerEnd = (e) => {
-        if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) return;
-        isDrawingRef.current = false;
-        activePointerIdRef.current = null;
-        lastPointRef.current = null;
-        lastMidRef.current = null;
         try { canvasRef.current?.releasePointerCapture(e.pointerId); } catch (err) {}
-        persistCanvas();
+
+        if (e.pointerType === 'pen') {
+          lastPenUpTimeRef.current = performance.now();
+        }
+
+        if (e.pointerType === 'touch') {
+          activeTouchesRef.current.delete(e.pointerId);
+          if (panStateRef.current && panStateRef.current.type === 'pinch') {
+            if (activeTouchesRef.current.size < 2) {
+              if (activeTouchesRef.current.size === 1) {
+                const [remId, remPt] = Array.from(activeTouchesRef.current.entries())[0];
+                panStateRef.current = { type: 'single', pointerId: remId, lastX: remPt.x, lastY: remPt.y };
+              } else {
+                panStateRef.current = null;
+                setIsDraggingPan(false);
+              }
+            }
+          }
+        }
+
+        if (panStateRef.current && panStateRef.current.type === 'single' && panStateRef.current.pointerId === e.pointerId) {
+          panStateRef.current = null;
+          setIsDraggingPan(false);
+        }
+
+        if (drawingPointerIdRef.current !== e.pointerId) return;
+        drawingPointerIdRef.current = null;
+        drawingPointerTypeRef.current = null;
+
+        if (eraserStateRef.current.active && eraserStateRef.current.pointerId === e.pointerId) {
+          const didErase = eraserStateRef.current.didErase;
+          eraserStateRef.current = { active: false, pointerId: null, lastWorld: null, didErase: false, trail: [] };
+          scheduleRender();
+          if (didErase) persistSketch();
+          return;
+        }
+
+        if (activeStrokeRef.current) {
+          const completed = activeStrokeRef.current;
+          activeStrokeRef.current = null;
+          pushUndoSnapshot();
+          InfiniteInkEngine.ensureCached(completed);
+          strokesRef.current = [...strokesRef.current, completed];
+          scheduleRender();
+          persistSketch();
+        }
       };
 
-      const handleUndo = () => {
-        const canvas = canvasRef.current;
-        if (!canvas || undoStackRef.current.length === 0) return;
-        const ctx = canvas.getContext('2d');
-        const prevSnap = undoStackRef.current.pop();
-        ctx.putImageData(prevSnap, 0, 0);
-        setUndoCount(undoStackRef.current.length);
-        SoundFX.tick();
-        persistCanvas();
-      };
+      const cursorClass = isDraggingPan
+        ? 'cursor-grabbing'
+        : tool === 'hand'
+        ? 'cursor-grab'
+        : tool === 'eraser'
+        ? 'cursor-cell'
+        : 'cursor-crosshair';
 
-      const handleClear = () => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        if (hasInk && !window.confirm('Xóa toàn bộ nét viết tay của câu này?')) return;
-        pushUndoSnapshot();
-        const ctx = canvas.getContext('2d');
-        ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
-        SoundFX.tick();
-        persistCanvas();
-      };
-
-      const paperStyle = paperBg === 'dots'
-        ? { backgroundColor: '#FAF9F5', backgroundImage: 'radial-gradient(#CBD5E1 1.15px, transparent 1.15px)', backgroundSize: '20px 20px' }
-        : paperBg === 'lines'
-        ? { backgroundColor: '#FAF9F5', backgroundImage: 'repeating-linear-gradient(to bottom, transparent, transparent 27px, #E2E8F0 27px, #E2E8F0 28px)' }
-        : { backgroundColor: '#FAF9F5' };
+      const paperLabel = paperBg === 'grid' ? 'Ô vuông' : paperBg === 'dots' ? 'Chấm bi' : paperBg === 'lines' ? 'Dòng kẻ' : 'Trống';
 
       return (
-        <div id="stylus-sketchpad-wrap" className="space-y-2.5">
-          {/* Compact Stylus Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            {/* Tools + Colors */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08]">
-                <button
-                  type="button"
-                  onClick={() => setTool('pen')}
-                  title="Bút viết"
-                  className={`px-2.5 py-1 rounded-full font-semibold transition ${tool === 'pen' ? 'bg-[#007AFF] text-white shadow-sm' : 'text-slate-600 dark:text-slate-300'}`}
-                >
-                  ✏️ Bút
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTool('highlighter')}
-                  title="Bút nhớ vàng"
-                  className={`px-2.5 py-1 rounded-full font-semibold transition ${tool === 'highlighter' ? 'bg-amber-400 text-slate-900 shadow-sm' : 'text-slate-600 dark:text-slate-300'}`}
-                >
-                  🖍️ Nhớ
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTool('eraser')}
-                  title="Tẩy nét viết"
-                  className={`px-2.5 py-1 rounded-full font-semibold transition ${tool === 'eraser' ? 'bg-slate-800 dark:bg-white text-white dark:text-slate-900 shadow-sm' : 'text-slate-600 dark:text-slate-300'}`}
-                >
-                  🧹 Tẩy
-                </button>
-              </div>
-
-              {/* Colors */}
-              {tool === 'pen' && (
-                <div className="flex items-center gap-1 px-1.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
-                  {INK_COLORS.map(c => (
-                    <button
-                      key={c.hex}
-                      type="button"
-                      title={c.label}
-                      onClick={() => setColor(c.hex)}
-                      style={{ backgroundColor: c.hex }}
-                      className={`w-5 h-5 rounded-full border-2 transition ${color === c.hex ? 'border-[#007AFF] scale-110 ring-2 ring-[#007AFF]/30' : 'border-white/80 dark:border-slate-700'}`}
-                    />
-                  ))}
-                </div>
-              )}
-
-              {/* Stroke sizes */}
-              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
-                {[{ v: 2.8, lbl: 'S' }, { v: 4.5, lbl: 'M' }, { v: 8, lbl: 'L' }].map(sz => (
-                  <button
-                    key={sz.lbl}
-                    type="button"
-                    onClick={() => setStrokeSize(sz.v)}
-                    className={`w-6 h-6 rounded-full text-[11px] font-bold transition ${strokeSize === sz.v ? 'bg-white dark:bg-slate-700 text-[#007AFF] shadow-sm' : 'text-slate-500 dark:text-slate-400'}`}
-                  >
-                    {sz.lbl}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Palm Rejection + Paper + Undo/Clear */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                id="stylus-pen-only-btn"
-                type="button"
-                onClick={() => { SoundFX.tick(); setPenOnly(v => !v); }}
-                title="Bật để chống tì tay trên iPad: chỉ nhận Apple Pencil/bút cảm ứng, ngón tay để cuộn trang"
-                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border apple-press transition ${
-                  penOnly
-                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-black/[0.04] dark:bg-white/[0.08] border-transparent text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                ✋ Chống tì tay: {penOnly ? 'BẬT' : 'TẮT'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setPaperBg(p => p === 'dots' ? 'lines' : p === 'lines' ? 'blank' : 'dots')}
-                title="Đổi nền giấy viết (Chấm bi / Dòng kẻ / Trống)"
-                className="px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] text-[11px] font-medium text-slate-600 dark:text-slate-300 apple-press"
-              >
-                📄 {paperBg === 'dots' ? 'Chấm bi' : paperBg === 'lines' ? 'Dòng kẻ' : 'Trống'}
-              </button>
-
-              <button
-                type="button"
-                onClick={handleUndo}
-                disabled={undoCount === 0}
-                title="Hoàn tác nét vừa viết"
-                className="px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 apple-press"
-              >
-                ↩️ Hoàn tác
-              </button>
-
-              <button
-                type="button"
-                onClick={handleClear}
-                disabled={!hasInk}
-                title="Xóa toàn bộ bảng viết"
-                className="px-2.5 py-1 rounded-full bg-red-500/10 text-[#FF3B30] text-[11px] font-medium disabled:opacity-40 apple-press"
-              >
-                🗑️ Xóa
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setExpanded(v => !v)}
-                title={expanded ? 'Thu gọn chiều cao bảng viết' : 'Mở rộng chiều cao bảng viết'}
-                className="px-2 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] text-[11px] font-medium text-slate-600 dark:text-slate-300 apple-press"
-              >
-                {expanded ? '↕️ Thu gọn' : '↕️ Mở rộng'}
-              </button>
-
-              {hasInk && onPreview && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (lastSavedUrlRef.current) onPreview(lastSavedUrlRef.current);
-                  }}
-                  title="Phóng to toàn màn hình ghi chú viết tay"
-                  className="px-2 py-1 rounded-full bg-blue-500/10 text-[#007AFF] text-[11px] font-semibold apple-press"
-                >
-                  🔍 Phóng to
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Drawing Surface */}
+        <div id="stylus-sketchpad-wrap" className="space-y-2">
+          {/* Inline Infinite Paper Surface */}
           <div
-            style={paperStyle}
-            className="relative w-full rounded-2xl overflow-hidden border border-black/[0.12] dark:border-white/[0.18] shadow-inner select-none"
+            ref={containerRef}
+            className={`relative w-full rounded-2xl overflow-hidden border border-black/[0.12] dark:border-white/[0.18] shadow-inner select-none bg-[#FBF9F1] transition-[height] duration-200 ${
+              expanded ? 'h-[480px] sm:h-[580px]' : 'h-[340px] sm:h-[400px]'
+            }`}
           >
             <canvas
               id="stylus-sketch-canvas"
               ref={canvasRef}
-              width={CANVAS_W}
-              height={CANVAS_H}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerEnd}
               onPointerCancel={handlePointerEnd}
-              style={{ touchAction: penOnly ? 'pan-y' : 'none' }}
-              className={`w-full block cursor-crosshair ${expanded ? 'h-[340px] sm:h-[400px]' : 'h-[240px] sm:h-[300px]'}`}
+              style={{ touchAction: 'none' }}
+              className={`w-full h-full block ${cursorClass}`}
             />
+
+            {/* Floating Rounded-Pill Top Toolbar (matching Noteful / Prodrafts video aesthetic) */}
+            <div className="pointer-events-none absolute top-2.5 inset-x-2 flex justify-center z-10">
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                className="pointer-events-auto max-w-full overflow-x-auto scrollbar-none flex items-center gap-1 px-2 py-1 rounded-full bg-white/95 backdrop-blur-md border border-black/[0.09] shadow-[0_6px_22px_-4px_rgba(20,16,8,0.14)] text-slate-700"
+              >
+                {/* Undo / Redo */}
+                <button
+                  id="sketch-undo-btn"
+                  type="button"
+                  onClick={handleUndo}
+                  disabled={undoCount === 0}
+                  title="Hoàn tác (Ctrl+Z)"
+                  className="shrink-0 w-7 h-7 rounded-full flex items-center justify-center hover:bg-black/[0.06] disabled:opacity-30 apple-press"
+                >
+                  <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M9 14 4 9l5-5" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+                  </svg>
+                </button>
+                <button
+                  id="sketch-redo-btn"
+                  type="button"
+                  onClick={handleRedo}
+                  disabled={redoCount === 0}
+                  title="Làm lại (Ctrl+Shift+Z)"
+                  className="shrink-0 w-7 h-7 rounded-full flex items-center justify-center hover:bg-black/[0.06] disabled:opacity-30 apple-press"
+                >
+                  <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="m15 14 5-5-5-5" /><path d="M4 20v-7a4 4 0 0 1 4-4h12" />
+                  </svg>
+                </button>
+
+                <span className="shrink-0 w-px h-4 bg-black/[0.1] mx-0.5" />
+
+                {/* Fountain Pen (Default Active — icon-focused like video pill) */}
+                <button
+                  id="sketch-tool-fountain"
+                  type="button"
+                  onClick={() => { SoundFX.tick(); setTool('fountain'); }}
+                  title="Bút máy (nét thanh đậm theo lực nhấn & góc ngòi)"
+                  className={`shrink-0 w-8 h-7 rounded-full flex items-center justify-center apple-press transition ${
+                    tool === 'fountain'
+                      ? 'bg-amber-500/15 text-amber-900 ring-1 ring-amber-500/45 shadow-sm'
+                      : 'text-slate-600 hover:bg-black/[0.05]'
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 19l7-7 3 3-7 7-3-3z" />
+                    <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+                    <path d="M2 2l7.586 7.586" />
+                    <circle cx="11" cy="11" r="1.7" fill={tool === 'fountain' ? penColor : 'currentColor'} stroke="none" />
+                  </svg>
+                </button>
+
+                {/* Ballpoint Pen */}
+                <button
+                  id="sketch-tool-ballpoint"
+                  type="button"
+                  onClick={() => { SoundFX.tick(); setTool('ballpoint'); }}
+                  title="Bút bi (nét đều sắc nét)"
+                  className={`shrink-0 w-7 h-7 rounded-full flex items-center justify-center apple-press transition ${
+                    tool === 'ballpoint'
+                      ? 'bg-[#007AFF]/15 text-[#007AFF] ring-1 ring-[#007AFF]/40 shadow-sm'
+                      : 'text-slate-600 hover:bg-black/[0.05]'
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                    <path d="m15 5 4 4" />
+                  </svg>
+                </button>
+
+                {/* Highlighter */}
+                <button
+                  id="sketch-tool-highlighter"
+                  type="button"
+                  onClick={() => { SoundFX.tick(); setTool('highlighter'); }}
+                  title="Bút nhớ (đánh dấu dưới nét chữ)"
+                  className={`shrink-0 w-7 h-7 rounded-full flex items-center justify-center apple-press transition ${
+                    tool === 'highlighter'
+                      ? 'bg-yellow-400/30 text-amber-900 ring-1 ring-yellow-500/50 shadow-sm'
+                      : 'text-slate-600 hover:bg-black/[0.05]'
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="m9 11-6 6v3h9l3-3" />
+                    <path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" />
+                  </svg>
+                </button>
+
+                {/* Vector Stroke Eraser */}
+                <button
+                  id="sketch-tool-eraser"
+                  type="button"
+                  onClick={() => { SoundFX.tick(); setTool('eraser'); }}
+                  title="Tẩy nét (quẹt để xóa gọn từng nét chữ)"
+                  className={`shrink-0 w-7 h-7 rounded-full flex items-center justify-center apple-press transition ${
+                    tool === 'eraser'
+                      ? 'bg-rose-500/15 text-rose-700 ring-1 ring-rose-500/40 shadow-sm'
+                      : 'text-slate-600 hover:bg-black/[0.05]'
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+                    <path d="M22 21H7" />
+                    <path d="m5 11 9 9" />
+                  </svg>
+                </button>
+
+                {/* Hand Pan Tool */}
+                <button
+                  id="sketch-tool-hand"
+                  type="button"
+                  onClick={() => { SoundFX.tick(); setTool('hand'); }}
+                  title="Bàn tay kéo giấy vô hạn (hoặc giữ Space trên máy tính)"
+                  className={`shrink-0 w-7 h-7 rounded-full flex items-center justify-center text-[13px] apple-press transition ${
+                    tool === 'hand'
+                      ? 'bg-slate-800 text-white shadow-sm'
+                      : 'text-slate-600 hover:bg-black/[0.05]'
+                  }`}
+                >
+                  ✋
+                </button>
+
+                <span className="shrink-0 w-px h-4 bg-black/[0.1] mx-0.5" />
+
+                {/* Color Swatches */}
+                <div className="shrink-0 flex items-center gap-1 px-0.5">
+                  {activeSwatches.map(c => {
+                    const isSelected = activeColor === c.hex;
+                    return (
+                      <button
+                        key={c.hex}
+                        type="button"
+                        title={c.label}
+                        onClick={() => {
+                          SoundFX.tick();
+                          if (tool === 'highlighter') {
+                            setHlColor(c.hex);
+                          } else {
+                            setPenColor(c.hex);
+                            if (tool === 'eraser' || tool === 'hand') setTool('fountain');
+                          }
+                        }}
+                        style={{ backgroundColor: c.hex }}
+                        className={`w-[18px] h-[18px] rounded-full border-2 transition ${
+                          isSelected
+                            ? 'border-white ring-2 ring-[#007AFF] scale-110 shadow-sm'
+                            : 'border-white/90 ring-1 ring-black/15 hover:scale-105'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+
+                <span className="shrink-0 w-px h-4 bg-black/[0.1] mx-0.5" />
+
+                {/* 3 Fine-tuned Nib Sizes (S / M / L) */}
+                <div className="shrink-0 inline-flex items-center gap-0.5 p-0.5 rounded-full bg-black/[0.04]">
+                  {NIB_SIZES.map(sz => (
+                    <button
+                      key={sz.key}
+                      type="button"
+                      onClick={() => { SoundFX.tick(); setNibSizeKey(sz.key); }}
+                      title={`Cỡ ngòi ${sz.key}`}
+                      className={`w-[22px] h-[22px] rounded-full text-[10px] font-bold transition ${
+                        nibSizeKey === sz.key
+                          ? 'bg-white text-slate-900 shadow-sm ring-1 ring-black/10'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {sz.key}
+                    </button>
+                  ))}
+                </div>
+
+                <span className="shrink-0 w-px h-4 bg-black/[0.1] mx-0.5" />
+
+                {/* Apple Pencil-only Ink Toggle */}
+                <button
+                  id="stylus-pen-only-btn"
+                  type="button"
+                  onClick={() => { SoundFX.tick(); setPenOnly(v => !v); }}
+                  title={penOnly
+                    ? 'Chỉ bút BẬT: Apple Pencil viết ngay (chống tì tay), ngón tay dùng để kéo & phóng to trang giấy'
+                    : 'Chỉ bút TẮT: Có thể viết bằng 1 ngón tay, dùng 2 ngón để kéo & phóng to trang giấy'}
+                  className={`shrink-0 h-7 px-2 rounded-full text-[10.5px] font-semibold border apple-press transition flex items-center gap-1 whitespace-nowrap ${
+                    penOnly
+                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-800'
+                      : 'bg-black/[0.04] border-transparent text-slate-600 hover:bg-black/[0.07]'
+                  }`}
+                >
+                  <span>{penOnly ? '✒️' : '👆'}</span>
+                  <span>{penOnly ? 'Chỉ bút' : 'Vẽ tay'}</span>
+                </button>
+
+                {/* Clear Canvas */}
+                <button
+                  id="sketch-clear-btn"
+                  type="button"
+                  onClick={handleClear}
+                  disabled={!hasInk}
+                  title="Xóa toàn bộ trang giấy câu này"
+                  className="shrink-0 w-7 h-7 rounded-full flex items-center justify-center text-[#FF3B30] hover:bg-red-500/10 disabled:opacity-30 apple-press"
+                >
+                  <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                    <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            {/* Subtle Empty-State Hint (non-blocking, disappears on first stroke) */}
             {!hasInk && (
-              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
-                <span className="text-xl mb-1">✍️</span>
-                <span className="text-xs font-medium">Viết tay trực tiếp bằng Apple Pencil / bút cảm ứng ngay tại đây</span>
-                <span className="text-[11px] opacity-80 mt-0.5">Tự động lưu theo Câu {questionId} & đồng bộ Cloud</span>
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-6 pt-8 text-amber-950/35">
+                <span className="text-xl mb-1">✒️</span>
+                <span className="text-xs font-semibold">Giấy vô hạn • Bút máy thanh đậm (Câu {questionId})</span>
+                <span className="text-[11px] mt-0.5">
+                  Apple Pencil viết ngay • 1–2 ngón tay kéo &amp; zoom 4 hướng không giới hạn
+                </span>
               </div>
             )}
+
+            {/* Bottom-Left Floating Zoom & Recenter Pill (matching 95% + reset pill in video) */}
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="absolute left-3 bottom-3 z-10 inline-flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-white/95 backdrop-blur-md border border-black/[0.09] shadow-[0_4px_16px_-2px_rgba(20,16,8,0.14)] text-slate-700 text-[11px] font-semibold"
+            >
+              <button
+                id="sketch-zoom-out-btn"
+                type="button"
+                onClick={() => handleZoomStep(0.85)}
+                title="Thu nhỏ"
+                className="w-6 h-6 rounded-full flex items-center justify-center hover:bg-black/[0.06] text-sm font-bold apple-press"
+              >
+                −
+              </button>
+              <button
+                id="sketch-zoom-label"
+                type="button"
+                onClick={handleResetZoom100}
+                title="Đưa tỷ lệ về 100%"
+                className="px-1.5 h-6 rounded-full hover:bg-black/[0.05] tabular-nums min-w-[42px] text-center"
+              >
+                {zoomPct}%
+              </button>
+              <button
+                id="sketch-zoom-in-btn"
+                type="button"
+                onClick={() => handleZoomStep(1.18)}
+                title="Phóng to"
+                className="w-6 h-6 rounded-full flex items-center justify-center hover:bg-black/[0.06] text-sm font-bold apple-press"
+              >
+                +
+              </button>
+              <span className="w-px h-4 bg-black/[0.1] mx-0.5" />
+              <button
+                id="sketch-recenter-btn"
+                type="button"
+                onClick={handleRecenter}
+                title="Căn giữa toàn bộ nét viết / Về gốc tọa độ"
+                className="w-6 h-6 rounded-full flex items-center justify-center hover:bg-black/[0.06] text-slate-700 apple-press"
+              >
+                <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+                </svg>
+              </button>
+            </div>
           </div>
 
+          {/* Compact Utility Strip Below Canvas (Paper Grid / Expand Height / Lightbox Preview / Status) */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-            <span>
+            <span className="truncate">
               {stylusDetected
-                ? '✨ Đã nhận diện bút cảm ứng (hỗ trợ lực nhấn).'
-                : '💡 Mẹo iPad: Bật "Chống tì tay" để kê lòng bàn tay viết bằng Apple Pencil, dùng ngón tay cuộn trang.'}
+                ? `✨ Apple Pencil đang hoạt động (nhận lực nhấn • ${strokeCount} nét).`
+                : penOnly
+                ? '💡 iPad: Apple Pencil viết ngay, ngón tay kéo & chụm zoom giấy vô hạn. Máy tính: chuột vẽ, ✋ kéo giấy.'
+                : '💡 Đang bật Vẽ tay (1 ngón viết, 2 ngón kéo & phóng to giấy vô hạn).'}
             </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  SoundFX.tick();
+                  setPaperBg(p => p === 'grid' ? 'dots' : p === 'dots' ? 'lines' : p === 'lines' ? 'blank' : 'grid');
+                }}
+                title="Đổi nền giấy vô hạn (Ô vuông / Chấm bi / Dòng kẻ / Trống)"
+                className="px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] font-medium text-slate-600 dark:text-slate-300 apple-press"
+              >
+                ⊞ {paperLabel}
+              </button>
+              <button
+                id="sketch-expand-btn"
+                type="button"
+                onClick={() => { SoundFX.tick(); setExpanded(v => !v); }}
+                title={expanded ? 'Thu gọn khung giấy' : 'Mở rộng chiều cao khung giấy (không kéo giãn nét)'}
+                className="px-2.5 py-1 rounded-full bg-black/[0.04] dark:bg-white/[0.08] font-medium text-slate-600 dark:text-slate-300 apple-press"
+              >
+                {expanded ? '↕️ Thu gọn' : '↕️ Mở rộng'}
+              </button>
+              {hasInk && onPreview && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = lastPreviewUrlRef.current || InfiniteInkEngine.renderPreviewPng(strokesRef.current, legacyImgRef.current, paperBgRef.current);
+                    if (url) onPreview(url);
+                  }}
+                  title="Xem ảnh toàn màn hình ghi chú viết tay"
+                  className="px-2.5 py-1 rounded-full bg-blue-500/10 text-[#007AFF] font-semibold apple-press"
+                >
+                  🔍 Xem ảnh
+                </button>
+              )}
+            </div>
           </div>
         </div>
       );
@@ -2600,7 +3967,14 @@
         setNoteTab(tab);
         try { localStorage.setItem('eduquiz_dls_note_tab', tab); } catch (e) {}
       };
-      const hasNoteContent = (noteObj) => Boolean(noteObj && (noteObj.text || (noteObj.images && noteObj.images.length > 0) || noteObj.sketch));
+      const hasNoteContent = (noteObj) => Boolean(
+        noteObj && (
+          noteObj.text ||
+          (noteObj.images && noteObj.images.length > 0) ||
+          noteObj.sketch ||
+          (noteObj.sketchVectors && Array.isArray(noteObj.sketchVectors.strokes) && noteObj.sketchVectors.strokes.length > 0)
+        )
+      );
       const [previewImage, setPreviewImage] = useState(null);
       const [isSyncOpen, setIsSyncOpen] = useState(() => urlParams.get('sync_modal') === '1');
 
@@ -4159,16 +5533,23 @@
         handleSaveAndSync({ ...notes, [qId]: updated });
       };
 
-      const handleUpdateNoteSketch = (qId, sketchDataUrl) => {
+      const handleUpdateNoteSketch = (qId, payload) => {
         const existing = notes[qId] || {};
+        const isObj = payload && typeof payload === 'object';
+        const nextSketch = isObj ? (payload.sketch || '') : (payload || '');
+        const nextVectors = isObj ? (payload.sketchVectors || null) : (existing.sketchVectors || null);
+        const hasVectorInk = Boolean(
+          nextVectors && ((Array.isArray(nextVectors.strokes) && nextVectors.strokes.length > 0) || nextVectors.legacyBg)
+        );
         const updated = {
           ...existing,
           text: existing.text || '',
           images: existing.images || [],
-          sketch: sketchDataUrl || '',
+          sketch: nextSketch,
+          sketchVectors: hasVectorInk ? nextVectors : null,
           updatedAt: Date.now()
         };
-        if (!updated.text && updated.images.length === 0 && !updated.sketch) {
+        if (!updated.text && updated.images.length === 0 && !updated.sketch && !updated.sketchVectors) {
           EduNotesDB.delete(qId);
           const all = { ...notes };
           delete all[qId];
@@ -5407,8 +6788,8 @@
                                 : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                             }`}
                           >
-                            <span>✍️ Viết tay (iPad / Bút)</span>
-                            {notes[currentQ.id]?.sketch && (
+                            <span>✒️ Viết tay vô hạn</span>
+                            {(notes[currentQ.id]?.sketch || notes[currentQ.id]?.sketchVectors?.strokes?.length > 0) && (
                               <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
                             )}
                           </button>
@@ -5425,7 +6806,8 @@
                       <StylusSketchPad
                         questionId={currentQ.id}
                         initialDataUrl={notes[currentQ.id]?.sketch || ''}
-                        onSaveSketch={(dataUrl) => handleUpdateNoteSketch(currentQ.id, dataUrl)}
+                        initialVectors={notes[currentQ.id]?.sketchVectors || null}
+                        onSaveSketch={(payload) => handleUpdateNoteSketch(currentQ.id, payload)}
                         onPreview={(src) => setPreviewImage(src)}
                       />
                     ) : (
