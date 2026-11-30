@@ -4507,8 +4507,13 @@
       });
 
       const [isMatrixOpen, setIsMatrixOpen] = useState(() => urlParams.get('matrix') === '1');
+      const [isChapterResetOpen, setIsChapterResetOpen] = useState(false);
       const [isToolsMenuOpen, setIsToolsMenuOpen] = useState(() => urlParams.get('tools') === '1');
       const toolsMenuRef = useRef(null);
+
+      useEffect(() => {
+        if (!isMatrixOpen) setIsChapterResetOpen(false);
+      }, [isMatrixOpen]);
 
       const [matrixFilter, setMatrixFilter] = useState('all');
       const [activePracticeFilter, setActivePracticeFilter] = useState(null);
@@ -5924,6 +5929,69 @@
         }
       };
 
+      const handleResetChapterProgress = (chapterId) => {
+        if (mode !== 'practice') return;
+        const chapMeta = CHAPTER_META.find(c => c.id === chapterId);
+        const chapQs = RAW_QUESTIONS.filter(q => q.chapter === chapterId);
+        if (chapQs.length === 0) return;
+
+        const chapIds = new Set(chapQs.map(q => q.id));
+        const hasAnyDraftOrAnswer = (q) => (
+          userAnswers[q.id] !== undefined ||
+          Boolean(blankInputs[q.id]) ||
+          Boolean(tfSelections[q.id] && Object.keys(tfSelections[q.id]).length > 0) ||
+          Boolean(tfSubmitted[q.id]) ||
+          Boolean(currentPairs[q.id] && Object.keys(currentPairs[q.id]).length > 0) ||
+          Boolean(orderingOrders[q.id]) ||
+          Boolean(orderingSubmitted[q.id])
+        );
+        const affectedCount = chapQs.filter(hasAnyDraftOrAnswer).length;
+        if (affectedCount === 0) {
+          SoundFX.tick();
+          setShuffleToast(`ℹ️ ${chapMeta ? chapMeta.short : `Bài ${chapterId}`} hiện chưa có đáp án nào để xóa!`);
+          return;
+        }
+
+        const chapLabel = chapMeta ? chapMeta.short : `Bài ${chapterId}`;
+        const confirmed = window.confirm(
+          `Bạn có chắc chắn muốn xóa các đáp án đã chọn của ${chapLabel} (${affectedCount}/${chapQs.length} câu) để làm lại không?\n(Ghi chú, câu đã ghim, điểm EXP và tiến độ các bài khác vẫn được giữ nguyên)`
+        );
+        if (!confirmed) return;
+
+        SoundFX.tick();
+        setSelectedLeft(null);
+        const stripChapterIds = (obj) => {
+          const next = { ...obj };
+          chapIds.forEach(id => delete next[id]);
+          return next;
+        };
+
+        const nextUserAnswers = stripChapterIds(userAnswers);
+        setUserAnswers(nextUserAnswers);
+        setBlankInputs(stripChapterIds);
+        setTfSelections(stripChapterIds);
+        setTfSubmitted(stripChapterIds);
+        setCurrentPairs(stripChapterIds);
+        setOrderingOrders(stripChapterIds);
+        setOrderingSubmitted(stripChapterIds);
+        setShowHint(stripChapterIds);
+        setShowStudyExplanation(stripChapterIds);
+
+        setSelectedChapter(chapterId);
+        setMatrixChapterFilter(chapterId);
+        setActivePracticeFilter(null);
+        setActiveLabFilter(null);
+        setPracticeQuestions(chapQs);
+        setPracticeIndex(0);
+        setIsChapterResetOpen(false);
+        setIsMatrixOpen(false);
+        setShuffleToast(`↺ Đã xóa đáp án ${chapLabel} — giữ nguyên ghi chú & ghim!`);
+
+        if (currentUser && syncKey) {
+          EduCloudSync.push(buildSyncPayload({ userAnswers: nextUserAnswers, currentIndex: 0 }), syncKey);
+        }
+      };
+
       const handleResetFilteredAnswers = (filterList, filterType) => {
         if (!filterList || filterList.length === 0) return;
         if (!window.confirm(`Bạn có muốn xóa đáp án của ${filterList.length} câu hỏi này để làm lại từ đầu không?`)) return;
@@ -7302,7 +7370,7 @@
                 )}
 
                 {/* Card Metadata Header Row */}
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-4 border-b border-black/[0.05] dark:border-white/[0.06]">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-500/10 text-[#007AFF] dark:text-[#3898FF] border border-blue-500/20">
                       {questionTypeBadge(currentQ.type)}
@@ -7325,7 +7393,7 @@
                     )}
                   </div>
 
-                  {/* Quick Actions */}
+                  {/* Quick Actions & Navigation */}
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {mode === 'practice' && (
                       <button
@@ -7363,6 +7431,24 @@
                     >
                       <span>{flagged[currentQ.id] ? '★' : '☆'}</span>
                       <span>{flagged[currentQ.id] ? 'Đã ghim' : 'Ghim (F)'}</span>
+                    </button>
+
+                    <button
+                      id="prev-q-btn"
+                      onClick={handlePrev}
+                      title="Câu trước (Phím ←)"
+                      className="flex items-center gap-1 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] text-slate-700 dark:text-slate-200 apple-press"
+                    >
+                      ← Câu trước
+                    </button>
+
+                    <button
+                      id="next-q-btn"
+                      onClick={handleNext}
+                      title="Câu kế tiếp (Phím →)"
+                      className="flex items-center gap-1 px-3 sm:px-3.5 py-1 rounded-full text-xs font-semibold bg-[#007AFF] hover:bg-[#0062cc] text-white shadow-sm apple-press"
+                    >
+                      Câu kế tiếp →
                     </button>
                   </div>
                 </div>
@@ -8302,30 +8388,6 @@
                     </div>
                   </div>
                 )}
-
-                {/* CARD FOOTER NAVIGATION */}
-                <div className="mt-7 pt-4 border-t border-black/[0.06] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-bold text-slate-400">BY KIETTRAN-D4A</span>
-                  </div>
-
-                  <div className="flex items-center gap-2 ml-auto">
-                    <button
-                      id="prev-q-btn"
-                      onClick={handlePrev}
-                      className="px-4 py-2 rounded-full bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] font-semibold text-slate-700 dark:text-slate-200 apple-press"
-                    >
-                      ← Câu trước
-                    </button>
-                    <button
-                      id="next-q-btn"
-                      onClick={handleNext}
-                      className="px-5 py-2 rounded-full bg-[#007AFF] hover:bg-[#0062cc] text-white font-semibold shadow-sm apple-press"
-                    >
-                      Câu kế tiếp →
-                    </button>
-                  </div>
-                </div>
               </div>
             )}
           </main>
@@ -8356,7 +8418,7 @@
                 {mode !== 'exam' && (
                   <div className="flex items-center gap-1.5 py-2.5 border-b border-black/[0.04] dark:border-white/[0.06] overflow-x-auto scrollbar-none">
                     <button
-                      onClick={() => { SoundFX.tick(); setMatrixChapterFilter('all'); }}
+                      onClick={() => { SoundFX.tick(); setMatrixChapterFilter('all'); setIsChapterResetOpen(false); }}
                       className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap ${matrixChapterFilter === 'all' ? 'bg-slate-800 dark:bg-white text-white dark:text-slate-900' : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'}`}
                     >
                       Tất cả ({RAW_QUESTIONS.length})
@@ -8364,7 +8426,8 @@
                     {CHAPTER_META.map(c => (
                       <button
                         key={c.id}
-                        onClick={() => { SoundFX.tick(); setMatrixChapterFilter(c.id); }}
+                        data-matrix-chapter={c.id}
+                        onClick={() => { SoundFX.tick(); setMatrixChapterFilter(c.id); setIsChapterResetOpen(false); }}
                         className={`px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap ${matrixChapterFilter === c.id ? 'bg-slate-800 dark:bg-white text-white dark:text-slate-900' : 'bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'}`}
                       >
                         Bài {c.id} ({c.count})
@@ -8487,6 +8550,48 @@
                   )}
                 </div>
 
+                {mode === 'practice' && isChapterResetOpen && (
+                  <div
+                    id="matrix-chapter-reset-panel"
+                    className="mt-2 p-3 rounded-2xl bg-amber-500/[0.08] dark:bg-amber-500/[0.12] border border-amber-500/25 text-xs animate-fadeIn"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <span className="font-bold text-amber-800 dark:text-amber-200">
+                        ↺ Chọn bài muốn xóa đáp án để làm lại (giữ nguyên ghi chú, ghim & EXP):
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsChapterResetOpen(false)}
+                        className="text-slate-500 hover:text-slate-700 dark:text-slate-400 font-bold px-1.5"
+                        aria-label="Đóng chọn bài làm lại"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {CHAPTER_META.map(c => {
+                        const chapQs = RAW_QUESTIONS.filter(q => q.chapter === c.id);
+                        const chapDone = chapQs.filter(q => checkIsAnswered(q)).length;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            data-reset-chapter={c.id}
+                            onClick={() => handleResetChapterProgress(c.id)}
+                            className={`px-3 py-1.5 rounded-full text-xs font-semibold apple-press border transition ${
+                              chapDone > 0
+                                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 border-amber-500/30'
+                                : 'bg-black/[0.04] dark:bg-white/[0.06] text-slate-500 dark:text-slate-400 border-black/[0.06] dark:border-white/[0.08]'
+                            }`}
+                          >
+                            ↺ Bài {c.id} ({chapDone}/{c.count})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="pt-3 border-t border-black/[0.06] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2">
                     <span className="text-slate-500 font-medium">Tới câu:</span>
@@ -8520,7 +8625,23 @@
                       className="w-24 px-3 py-1.5 rounded-full border border-black/[0.1] dark:border-white/[0.12] bg-white dark:bg-[#1C1C1E] text-xs font-semibold"
                     />
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {mode === 'practice' && (
+                      <button
+                        id="reset-chapter-btn"
+                        onClick={() => {
+                          if (matrixChapterFilter !== 'all') {
+                            handleResetChapterProgress(matrixChapterFilter);
+                          } else {
+                            SoundFX.tick();
+                            setIsChapterResetOpen(v => !v);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-full bg-amber-500/12 hover:bg-amber-500/22 text-amber-700 dark:text-amber-300 border border-amber-500/25 font-semibold apple-press"
+                      >
+                        {matrixChapterFilter !== 'all' ? `↺ Làm lại Bài ${matrixChapterFilter}` : '↺ Làm lại từng bài'}
+                      </button>
+                    )}
                     {mode === 'practice' && (
                       <button
                         id="reset-progress-btn"
