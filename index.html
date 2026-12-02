@@ -4465,18 +4465,34 @@
       });
       const [spacedSessionRunning, setSpacedSessionRunning] = useState(false);
 
+      const normalizeTimerConfig = (raw) => {
+        const legacyEnabled = Boolean(raw && raw.enabled);
+        const legacyType = raw && raw.type;
+        return {
+          questionEnabled: typeof raw?.questionEnabled === 'boolean' ? raw.questionEnabled : (legacyEnabled && legacyType !== 'per_session'),
+          sessionEnabled: typeof raw?.sessionEnabled === 'boolean' ? raw.sessionEnabled : (legacyEnabled && legacyType === 'per_session'),
+          questionSeconds: Math.max(5, Math.min(600, parseInt(raw?.questionSeconds, 10) || 30)),
+          sessionMinutes: Math.max(1, Math.min(180, parseInt(raw?.sessionMinutes, 10) || 15)),
+          soundWarning: raw?.soundWarning !== undefined ? Boolean(raw.soundWarning) : true,
+          autoAdvanceOnQuestionTimeout: Boolean(raw?.autoAdvanceOnQuestionTimeout),
+        };
+      };
+
       const [timerConfig, setTimerConfig] = useState(() => {
         try {
           const raw = localStorage.getItem(SK.timerSettings);
-          if (raw) return JSON.parse(raw);
+          if (raw) return normalizeTimerConfig(JSON.parse(raw));
         } catch (e) {}
-        return { enabled: false, type: 'per_question', questionSeconds: 30, sessionMinutes: 15, soundWarning: true };
+        return normalizeTimerConfig(null);
       });
-      const [timerRemaining, setTimerRemaining] = useState(30);
-      const [isTimerPaused, setIsTimerPaused] = useState(false);
+      const [questionTimerRemaining, setQuestionTimerRemaining] = useState(() => timerConfig.questionSeconds || 30);
+      const [sessionTimerRemaining, setSessionTimerRemaining] = useState(() => (timerConfig.sessionMinutes || 15) * 60);
+      const [isQuestionTimerPaused, setIsQuestionTimerPaused] = useState(false);
+      const [isSessionTimerPaused, setIsSessionTimerPaused] = useState(false);
+      const [questionTimedOut, setQuestionTimedOut] = useState(false);
       const [isTimerModalOpen, setIsTimerModalOpen] = useState(false);
       const [isTimeoutModalOpen, setIsTimeoutModalOpen] = useState(false);
-      const [tempTimerConfig, setTempTimerConfig] = useState(timerConfig);
+      const [tempTimerConfig, setTempTimerConfig] = useState(() => normalizeTimerConfig(timerConfig));
 
       const currentRank = useMemo(() => getRankInfo(gamification.exp || 0), [gamification.exp]);
       const [autoReveal, setAutoReveal] = useState(() => {
@@ -4778,42 +4794,74 @@
         }
       }, [practiceIndex, practiceQuestions, mode, currentUser]);
 
-      // --- PRACTICE TIMER ---
+      // --- PRACTICE DUAL TIMERS (PER-QUESTION + WHOLE-SESSION SIMULTANEOUS) ---
       const prevPracticeQIdRef = useRef(currentQ?.id);
       useEffect(() => {
         if (mode === 'practice' && prevPracticeQIdRef.current !== currentQ?.id) {
           prevPracticeQIdRef.current = currentQ?.id;
-          if (timerConfig.enabled && timerConfig.type === 'per_question') {
-            setTimerRemaining(timerConfig.questionSeconds || 30);
-            setIsTimeoutModalOpen(false);
-            setIsTimerPaused(false);
+          if (timerConfig.questionEnabled) {
+            setQuestionTimerRemaining(timerConfig.questionSeconds || 30);
+            setQuestionTimedOut(false);
+            setIsQuestionTimerPaused(false);
           }
         }
-      }, [currentQ?.id, mode, timerConfig.enabled, timerConfig.type, timerConfig.questionSeconds]);
+      }, [currentQ?.id, mode, timerConfig.questionEnabled, timerConfig.questionSeconds]);
 
+      // 1. Per-question countdown interval (pauses cleanly when question is answered)
       useEffect(() => {
-        let interval = null;
-        if (mode === 'practice' && timerConfig.enabled && !isTimerPaused && !isTimeoutModalOpen) {
-          if (timerConfig.type === 'per_question' && userAnswers[currentQ?.id] !== undefined) {
-            return;
-          }
-          interval = setInterval(() => {
-            setTimerRemaining(prev => {
-              if (prev <= 1) {
-                clearInterval(interval);
-                SoundFX.timeoutAlert();
-                setIsTimeoutModalOpen(true);
-                return 0;
-              }
-              if (prev <= 6 && prev > 1 && timerConfig.soundWarning && !isMuted) {
-                SoundFX.timerBeep();
-              }
-              return prev - 1;
-            });
-          }, 1000);
+        if (mode !== 'practice' || !timerConfig.questionEnabled || isQuestionTimerPaused || questionTimedOut) return;
+        if (userAnswers[currentQ?.id] !== undefined) return;
+        const interval = setInterval(() => {
+          setQuestionTimerRemaining(prev => (prev > 0 ? prev - 1 : 0));
+        }, 1000);
+        return () => clearInterval(interval);
+      }, [mode, timerConfig.questionEnabled, isQuestionTimerPaused, questionTimedOut, currentQ?.id, userAnswers]);
+
+      // 1b. Per-question beep & non-blocking timeout reaction
+      useEffect(() => {
+        if (mode !== 'practice' || !timerConfig.questionEnabled) return;
+        if (userAnswers[currentQ?.id] !== undefined) return;
+        if (questionTimerRemaining >= 1 && questionTimerRemaining <= 5 && questionTimerRemaining < (timerConfig.questionSeconds || 30) && !isQuestionTimerPaused && timerConfig.soundWarning && !isMuted) {
+          SoundFX.timerBeep();
         }
-        return () => { if (interval) clearInterval(interval); };
-      }, [mode, timerConfig.enabled, timerConfig.type, timerConfig.soundWarning, isTimerPaused, isTimeoutModalOpen, isMuted, currentQ?.id, userAnswers]);
+        if (questionTimerRemaining === 0 && !questionTimedOut) {
+          setQuestionTimedOut(true);
+          if (!isMuted) SoundFX.timeoutAlert();
+          setShuffleToast('⏱️ Đã hết thời gian câu này!');
+        }
+      }, [questionTimerRemaining, mode, timerConfig.questionEnabled, timerConfig.questionSeconds, timerConfig.soundWarning, isQuestionTimerPaused, questionTimedOut, isMuted, currentQ?.id, userAnswers]);
+
+      // 1c. Optional auto-advance when per-question timer expires
+      useEffect(() => {
+        if (mode !== 'practice' || !timerConfig.questionEnabled || !questionTimedOut || !timerConfig.autoAdvanceOnQuestionTimeout) return;
+        if (userAnswers[currentQ?.id] !== undefined) return;
+        if (safeIndex >= activeQuestions.length - 1) return;
+        const autoTimer = setTimeout(() => {
+          setPracticeIndex(prev => Math.min(activeQuestions.length - 1, prev + 1));
+        }, 650);
+        return () => clearTimeout(autoTimer);
+      }, [questionTimedOut, mode, timerConfig.questionEnabled, timerConfig.autoAdvanceOnQuestionTimeout, safeIndex, activeQuestions.length, currentQ?.id, userAnswers]);
+
+      // 2. Whole-session countdown interval (continues running across questions)
+      useEffect(() => {
+        if (mode !== 'practice' || !timerConfig.sessionEnabled || isSessionTimerPaused || isTimeoutModalOpen) return;
+        const interval = setInterval(() => {
+          setSessionTimerRemaining(prev => (prev > 0 ? prev - 1 : 0));
+        }, 1000);
+        return () => clearInterval(interval);
+      }, [mode, timerConfig.sessionEnabled, isSessionTimerPaused, isTimeoutModalOpen]);
+
+      // 2b. Whole-session beep & timeout modal reaction
+      useEffect(() => {
+        if (mode !== 'practice' || !timerConfig.sessionEnabled) return;
+        if (sessionTimerRemaining >= 1 && sessionTimerRemaining <= 10 && !isSessionTimerPaused && timerConfig.soundWarning && !isMuted) {
+          SoundFX.timerBeep();
+        }
+        if (sessionTimerRemaining === 0 && !isTimeoutModalOpen) {
+          if (!isMuted) SoundFX.timeoutAlert();
+          setIsTimeoutModalOpen(true);
+        }
+      }, [sessionTimerRemaining, mode, timerConfig.sessionEnabled, timerConfig.soundWarning, isSessionTimerPaused, isTimeoutModalOpen, isMuted]);
 
       // --- EXAM TIMER ---
       useEffect(() => {
@@ -6449,16 +6497,31 @@
         reader.readAsText(file);
       };
 
-      const saveTimerConfig = (cfg) => {
+      const saveTimerConfig = (rawCfg) => {
+        const cfg = normalizeTimerConfig(rawCfg);
         setTimerConfig(cfg);
         try { localStorage.setItem(SK.timerSettings, JSON.stringify(cfg)); } catch (e) {}
-        if (cfg.enabled) {
-          setTimerRemaining(cfg.type === 'per_session' ? (cfg.sessionMinutes || 15) * 60 : (cfg.questionSeconds || 30));
-          setIsTimerPaused(false);
+        if (cfg.questionEnabled) {
+          setQuestionTimerRemaining(cfg.questionSeconds || 30);
+          setQuestionTimedOut(false);
+          setIsQuestionTimerPaused(false);
+        }
+        if (cfg.sessionEnabled) {
+          setSessionTimerRemaining((cfg.sessionMinutes || 15) * 60);
+          setIsSessionTimerPaused(false);
+          setIsTimeoutModalOpen(false);
         }
         setIsTimerModalOpen(false);
         SoundFX.tick();
-        setShuffleToast(cfg.enabled ? '⏱️ Đã bật đồng hồ đếm ngược!' : '⏱️ Đã tắt đồng hồ đếm ngược.');
+        if (cfg.questionEnabled && cfg.sessionEnabled) {
+          setShuffleToast(`⏱️ Đã bật song song: ${cfg.questionSeconds}s/câu & ${cfg.sessionMinutes}p toàn bài!`);
+        } else if (cfg.questionEnabled) {
+          setShuffleToast(`⏱️ Đã bật hẹn giờ từng câu (${cfg.questionSeconds}s)!`);
+        } else if (cfg.sessionEnabled) {
+          setShuffleToast(`⏳ Đã bật hẹn giờ toàn bài (${cfg.sessionMinutes} phút)!`);
+        } else {
+          setShuffleToast('⏱️ Đã tắt tất cả đồng hồ đếm ngược.');
+        }
       };
 
       // --- KEYBOARD SHORTCUTS ---
@@ -7357,21 +7420,111 @@
             {/* SQUIRCLE QUESTION CARD */}
             {(mode === 'practice' || (mode === 'exam' && (examRunning || examSubmitted)) || (mode === 'spaced' && spacedSessionRunning)) && currentQ && (
               <div key={`${mode}-${currentQ.id}`} className="apple-card rounded-[28px] p-5 sm:p-8 relative transition-colors duration-200">
-                {mode === 'practice' && timerConfig.enabled && (
-                  <div className="mb-4 p-2.5 rounded-2xl bg-black/[0.03] dark:bg-white/[0.05] border border-black/[0.05] flex items-center gap-3">
-                    <span className={timerRemaining <= 5 && !isTimerPaused ? 'animate-bounce text-rose-500' : 'text-amber-500'}>⏱️</span>
-                    <span className="font-mono text-sm font-black min-w-[40px]">
-                      {timerConfig.type === 'per_session' ? formatTime(timerRemaining) : `${timerRemaining}s`}
-                    </span>
-                    <div className="flex-1 h-2 rounded-full bg-black/[0.06] dark:bg-white/[0.1] overflow-hidden">
+                {mode === 'practice' && (timerConfig.questionEnabled || timerConfig.sessionEnabled) && (
+                  <div id="dual-timer-stack" className="mb-4 flex flex-col gap-2">
+                    {timerConfig.questionEnabled && (
                       <div
-                        className="h-full rounded-full bg-amber-500 transition-all duration-300"
-                        style={{ width: `${Math.max(0, Math.min(100, (timerRemaining / (timerConfig.type === 'per_session' ? (timerConfig.sessionMinutes || 15) * 60 : (timerConfig.questionSeconds || 30))) * 100))}%` }}
-                      />
-                    </div>
-                    <button onClick={() => setIsTimerPaused(v => !v)} className="px-2.5 py-1 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold">
-                      {isTimerPaused ? '▶️' : '⏸️'}
-                    </button>
+                        id="question-timer-bar"
+                        className={`px-3 py-2 rounded-2xl border flex items-center gap-2.5 transition-colors ${
+                          questionTimedOut || (questionTimerRemaining <= 5 && !isQuestionTimerPaused)
+                            ? 'bg-rose-500/10 border-rose-500/35'
+                            : 'bg-black/[0.03] dark:bg-white/[0.05] border-black/[0.05] dark:border-white/[0.08]'
+                        }`}
+                      >
+                        <span className={questionTimerRemaining <= 5 && !isQuestionTimerPaused ? 'animate-bounce text-rose-500 text-sm' : 'text-amber-500 text-sm'}>⏱️</span>
+                        <span className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 whitespace-nowrap">Câu này</span>
+                        <span className={`font-mono text-xs sm:text-sm font-black whitespace-nowrap min-w-[44px] ${questionTimedOut || questionTimerRemaining <= 5 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
+                          {questionTimedOut ? 'Hết giờ' : `${questionTimerRemaining}s`}
+                        </span>
+                        <div className="flex-1 h-1.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] overflow-hidden min-w-[40px]">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${questionTimedOut || questionTimerRemaining <= 5 ? 'bg-rose-500' : 'bg-amber-500'}`}
+                            style={{ width: `${Math.max(0, Math.min(100, (questionTimerRemaining / (timerConfig.questionSeconds || 30)) * 100))}%` }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => { setQuestionTimerRemaining(p => p + 15); setQuestionTimedOut(false); }}
+                          title="Cộng thêm 15 giây cho câu này"
+                          className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold whitespace-nowrap"
+                        >
+                          +15s
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsQuestionTimerPaused(v => !v)}
+                          title={isQuestionTimerPaused ? 'Tiếp tục đồng hồ câu' : 'Tạm dừng đồng hồ câu'}
+                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
+                        >
+                          {isQuestionTimerPaused ? '▶️' : '⏸️'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setQuestionTimerRemaining(timerConfig.questionSeconds || 30); setQuestionTimedOut(false); setIsQuestionTimerPaused(false); }}
+                          title="Chạy lại đồng hồ câu này"
+                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
+                        >
+                          ↺
+                        </button>
+                        {!timerConfig.sessionEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => { setTempTimerConfig(normalizeTimerConfig(timerConfig)); setIsTimerModalOpen(true); }}
+                            title="Cài đặt hẹn giờ"
+                            className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
+                          >
+                            ⚙️
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {timerConfig.sessionEnabled && (
+                      <div
+                        id="session-timer-bar"
+                        className={`px-3 py-2 rounded-2xl border flex items-center gap-2.5 transition-colors ${
+                          sessionTimerRemaining <= 60 && !isSessionTimerPaused
+                            ? 'bg-rose-500/10 border-rose-500/35'
+                            : 'bg-indigo-500/[0.06] dark:bg-indigo-500/[0.12] border-indigo-500/20'
+                        }`}
+                      >
+                        <span className={sessionTimerRemaining <= 60 && !isSessionTimerPaused ? 'animate-pulse text-rose-500 text-sm' : 'text-indigo-500 text-sm'}>⏳</span>
+                        <span className="text-[11px] font-bold uppercase tracking-wide text-indigo-700 dark:text-indigo-300 whitespace-nowrap">Toàn bài</span>
+                        <span className={`font-mono text-xs sm:text-sm font-black whitespace-nowrap min-w-[52px] ${sessionTimerRemaining <= 60 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
+                          {formatTime(sessionTimerRemaining)}
+                        </span>
+                        <div className="flex-1 h-1.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] overflow-hidden min-w-[40px]">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${sessionTimerRemaining <= 60 ? 'bg-rose-500' : 'bg-indigo-500'}`}
+                            style={{ width: `${Math.max(0, Math.min(100, (sessionTimerRemaining / ((timerConfig.sessionMinutes || 15) * 60)) * 100))}%` }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsSessionTimerPaused(v => !v)}
+                          title={isSessionTimerPaused ? 'Tiếp tục đồng hồ toàn bài' : 'Tạm dừng đồng hồ toàn bài'}
+                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
+                        >
+                          {isSessionTimerPaused ? '▶️' : '⏸️'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setSessionTimerRemaining((timerConfig.sessionMinutes || 15) * 60); setIsSessionTimerPaused(false); }}
+                          title="Đặt lại đồng hồ toàn bài"
+                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
+                        >
+                          ↺
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setTempTimerConfig(normalizeTimerConfig(timerConfig)); setIsTimerModalOpen(true); }}
+                          title="Cài đặt hẹn giờ"
+                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
+                        >
+                          ⚙️
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -8850,63 +9003,151 @@
           )}
 
           {isTimerModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
-              <div className="apple-card rounded-[28px] max-w-md w-full p-6 shadow-2xl space-y-4 text-xs">
+            <div id="timer-settings-modal" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
+              <div className="apple-card rounded-[28px] max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-3.5 text-xs max-h-[90vh] overflow-y-auto">
                 <div className="flex items-center justify-between pb-3 border-b border-black/[0.06] dark:border-white/[0.08]">
-                  <h3 className="text-base font-bold">⏱️ Cài Đặt Đồng Hồ (Luyện tập)</h3>
-                  <button onClick={() => setIsTimerModalOpen(false)} className="w-8 h-8 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-bold">✕</button>
+                  <div>
+                    <h3 className="text-base font-bold">⏱️ Cài Đặt Hẹn Giờ Kép (Luyện tập)</h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Có thể bật song song 2 khung xếp dọc trên/dưới</p>
+                  </div>
+                  <button type="button" onClick={() => setIsTimerModalOpen(false)} className="w-8 h-8 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-bold">✕</button>
                 </div>
-                <label className="flex items-center justify-between p-3.5 rounded-2xl bg-black/[0.03] dark:bg-white/[0.05] cursor-pointer">
-                  <span className="font-bold">Bật đếm ngược luyện tập</span>
-                  <input type="checkbox" checked={tempTimerConfig.enabled} onChange={e => setTempTimerConfig(p => ({ ...p, enabled: e.target.checked }))} className="w-4 h-4 accent-amber-500" />
-                </label>
-                {tempTimerConfig.enabled && (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        onClick={() => setTempTimerConfig(p => ({ ...p, type: 'per_question' }))}
-                        className={`p-3 rounded-xl border font-bold ${tempTimerConfig.type === 'per_question' ? 'bg-amber-500/15 border-amber-500 text-amber-700' : 'border-black/10'}`}
-                      >
-                        ⏱️ Theo từng câu ({tempTimerConfig.questionSeconds}s)
-                      </button>
-                      <button
-                        onClick={() => setTempTimerConfig(p => ({ ...p, type: 'per_session' }))}
-                        className={`p-3 rounded-xl border font-bold ${tempTimerConfig.type === 'per_session' ? 'bg-amber-500/15 border-amber-500 text-amber-700' : 'border-black/10'}`}
-                      >
-                        ⏳ Theo phiên ({tempTimerConfig.sessionMinutes}p)
-                      </button>
+
+                {/* Card 1: Per-question timer */}
+                <div className={`p-3.5 rounded-2xl border space-y-2.5 transition-colors ${tempTimerConfig.questionEnabled ? 'bg-amber-500/[0.07] border-amber-500/35' : 'bg-black/[0.025] dark:bg-white/[0.04] border-black/[0.06] dark:border-white/[0.08]'}`}>
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div>
+                      <span className="font-bold text-sm block">⏱️ Hẹn giờ từng câu</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Tự đặt lại mỗi khi sang câu mới</span>
                     </div>
-                    {tempTimerConfig.type === 'per_question' ? (
+                    <input
+                      id="toggle-question-timer"
+                      type="checkbox"
+                      checked={Boolean(tempTimerConfig.questionEnabled)}
+                      onChange={e => setTempTimerConfig(p => ({ ...p, questionEnabled: e.target.checked }))}
+                      className="w-4 h-4 accent-amber-500"
+                    />
+                  </label>
+                  {tempTimerConfig.questionEnabled && (
+                    <div className="space-y-2 pt-1">
                       <div className="flex gap-1.5">
                         {[15, 20, 30, 45, 60].map(sec => (
-                          <button key={sec} onClick={() => setTempTimerConfig(p => ({ ...p, questionSeconds: sec }))} className={`flex-1 py-2 rounded-xl font-bold ${tempTimerConfig.questionSeconds === sec ? 'bg-amber-500 text-white' : 'bg-black/[0.05]'}`}>{sec}s</button>
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => setTempTimerConfig(p => ({ ...p, questionSeconds: sec }))}
+                            className={`flex-1 py-1.5 rounded-xl font-bold ${tempTimerConfig.questionSeconds === sec ? 'bg-amber-500 text-white' : 'bg-black/[0.06] dark:bg-white/[0.1]'}`}
+                          >
+                            {sec}s
+                          </button>
                         ))}
                       </div>
-                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">Tùy chỉnh (giây):</span>
+                        <input
+                          id="custom-question-seconds"
+                          type="number"
+                          min="5"
+                          max="600"
+                          value={tempTimerConfig.questionSeconds}
+                          onChange={e => setTempTimerConfig(p => ({ ...p, questionSeconds: Math.max(5, Math.min(600, parseInt(e.target.value, 10) || 5)) }))}
+                          className="w-24 px-2.5 py-1 rounded-xl border border-black/15 dark:border-white/20 bg-white dark:bg-[#2C2C2E] font-mono font-bold text-right"
+                        />
+                      </div>
+                      <label className="flex items-center justify-between pt-1 cursor-pointer text-[11px]">
+                        <span className="font-medium text-slate-600 dark:text-slate-300">Tự chuyển câu tiếp theo khi hết giờ câu</span>
+                        <input
+                          id="toggle-auto-advance"
+                          type="checkbox"
+                          checked={Boolean(tempTimerConfig.autoAdvanceOnQuestionTimeout)}
+                          onChange={e => setTempTimerConfig(p => ({ ...p, autoAdvanceOnQuestionTimeout: e.target.checked }))}
+                          className="w-3.5 h-3.5 accent-amber-500"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Card 2: Whole-session timer */}
+                <div className={`p-3.5 rounded-2xl border space-y-2.5 transition-colors ${tempTimerConfig.sessionEnabled ? 'bg-indigo-500/[0.07] border-indigo-500/35' : 'bg-black/[0.025] dark:bg-white/[0.04] border-black/[0.06] dark:border-white/[0.08]'}`}>
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div>
+                      <span className="font-bold text-sm block">⏳ Hẹn giờ toàn bộ bài làm</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Đếm liên tục qua mọi câu hỏi</span>
+                    </div>
+                    <input
+                      id="toggle-session-timer"
+                      type="checkbox"
+                      checked={Boolean(tempTimerConfig.sessionEnabled)}
+                      onChange={e => setTempTimerConfig(p => ({ ...p, sessionEnabled: e.target.checked }))}
+                      className="w-4 h-4 accent-indigo-500"
+                    />
+                  </label>
+                  {tempTimerConfig.sessionEnabled && (
+                    <div className="space-y-2 pt-1">
                       <div className="flex gap-1.5">
                         {[10, 15, 30, 45, 60].map(min => (
-                          <button key={min} onClick={() => setTempTimerConfig(p => ({ ...p, sessionMinutes: min }))} className={`flex-1 py-2 rounded-xl font-bold ${tempTimerConfig.sessionMinutes === min ? 'bg-amber-500 text-white' : 'bg-black/[0.05]'}`}>{min}p</button>
+                          <button
+                            key={min}
+                            type="button"
+                            onClick={() => setTempTimerConfig(p => ({ ...p, sessionMinutes: min }))}
+                            className={`flex-1 py-1.5 rounded-xl font-bold ${tempTimerConfig.sessionMinutes === min ? 'bg-indigo-600 text-white' : 'bg-black/[0.06] dark:bg-white/[0.1]'}`}
+                          >
+                            {min}p
+                          </button>
                         ))}
                       </div>
-                    )}
-                  </div>
-                )}
-                <div className="flex justify-end gap-2 pt-2">
-                  <button onClick={() => setIsTimerModalOpen(false)} className="px-4 py-2 rounded-full bg-black/[0.05] font-semibold">Hủy</button>
-                  <button onClick={() => saveTimerConfig(tempTimerConfig)} className="px-5 py-2 rounded-full bg-amber-500 text-white font-bold">Áp dụng</button>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">Tùy chỉnh (phút):</span>
+                        <input
+                          id="custom-session-minutes"
+                          type="number"
+                          min="1"
+                          max="180"
+                          value={tempTimerConfig.sessionMinutes}
+                          onChange={e => setTempTimerConfig(p => ({ ...p, sessionMinutes: Math.max(1, Math.min(180, parseInt(e.target.value, 10) || 1)) }))}
+                          className="w-24 px-2.5 py-1 rounded-xl border border-black/15 dark:border-white/20 bg-white dark:bg-[#2C2C2E] font-mono font-bold text-right"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <label className="flex items-center justify-between px-3 py-2.5 rounded-2xl bg-black/[0.025] dark:bg-white/[0.04] cursor-pointer">
+                  <span className="font-semibold">🔔 Âm thanh bíp cảnh báo sắp hết giờ</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(tempTimerConfig.soundWarning)}
+                    onChange={e => setTempTimerConfig(p => ({ ...p, soundWarning: e.target.checked }))}
+                    className="w-4 h-4 accent-amber-500"
+                  />
+                </label>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button type="button" onClick={() => setIsTimerModalOpen(false)} className="px-4 py-2 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-semibold">Hủy</button>
+                  <button id="save-timer-btn" type="button" onClick={() => saveTimerConfig(tempTimerConfig)} className="px-5 py-2 rounded-full bg-[#007AFF] hover:bg-[#0062cc] text-white font-bold">Áp dụng</button>
                 </div>
               </div>
             </div>
           )}
 
           {isTimeoutModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
+            <div id="session-timeout-modal" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
               <div className="apple-card rounded-3xl max-w-sm w-full p-6 text-center shadow-2xl space-y-4">
                 <div className="text-4xl">⏰</div>
-                <h3 className="text-lg font-bold">Đã Hết Thời Gian!</h3>
+                <div>
+                  <h3 className="text-lg font-bold">Đã Hết Thời Gian Toàn Bài!</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Thời gian phiên luyện tập của bạn đã kết thúc.</p>
+                </div>
                 <div className="flex flex-col gap-2 text-xs">
-                  <button onClick={() => { setTimerRemaining(prev => prev + 30); setIsTimeoutModalOpen(false); }} className="py-2.5 rounded-full bg-emerald-500 text-white font-bold">+30 giây suy nghĩ tiếp</button>
-                  <button onClick={() => { setIsTimeoutModalOpen(false); setTimerConfig(p => ({ ...p, enabled: false })); }} className="py-2.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-semibold">Tắt hẹn giờ</button>
+                  <button type="button" onClick={() => { setSessionTimerRemaining(300); setIsTimeoutModalOpen(false); }} className="py-2.5 rounded-full bg-emerald-500 text-white font-bold">+5 phút làm tiếp</button>
+                  <button type="button" onClick={() => { setSessionTimerRemaining((timerConfig.sessionMinutes || 15) * 60); setIsTimeoutModalOpen(false); }} className="py-2.5 rounded-full bg-indigo-500 text-white font-bold">↺ Chạy lại từ đầu ({timerConfig.sessionMinutes}p)</button>
+                  <button type="button" onClick={() => {
+                    const nextCfg = normalizeTimerConfig({ ...timerConfig, sessionEnabled: false });
+                    setTimerConfig(nextCfg);
+                    try { localStorage.setItem(SK.timerSettings, JSON.stringify(nextCfg)); } catch (e) {}
+                    setIsTimeoutModalOpen(false);
+                  }} className="py-2.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-semibold">Tắt hẹn giờ toàn bài</button>
                 </div>
               </div>
             </div>
