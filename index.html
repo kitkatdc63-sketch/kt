@@ -4541,6 +4541,9 @@
       const [isHandbookOpen, setIsHandbookOpen] = useState(false);
       const [isHandbookBannerExpanded, setIsHandbookBannerExpanded] = useState(false);
       const [isNoteOpen, setIsNoteOpen] = useState(() => urlParams.get('note') === '1');
+      const [isTextNoteExpanded, setIsTextNoteExpanded] = useState(false);
+      const [questionCopied, setQuestionCopied] = useState(false);
+      const copyResetTimerRef = useRef(null);
       const [noteTab, setNoteTab] = useState(() => {
         try {
           const saved = localStorage.getItem('eduquiz_dls_note_tab');
@@ -5576,6 +5579,80 @@
         delKey(setShowHint);
         delKey(setShowStudyExplanation);
         setShuffleToast('↺ Đã đặt lại câu hỏi này để làm lại!');
+      };
+
+      useEffect(() => {
+        setQuestionCopied(false);
+      }, [currentQ?.id, mode]);
+
+      const copyTextToClipboard = async (text) => {
+        if (!text) return false;
+        let copied = false;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          }
+        } catch (e) {}
+        if (!copied) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.top = '-9999px';
+            ta.style.left = '-9999px';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            ta.setSelectionRange(0, ta.value.length);
+            copied = document.execCommand('copy');
+            document.body.removeChild(ta);
+          } catch (e) {}
+        }
+        return copied;
+      };
+
+      const buildPlainQuestionCopyText = () => {
+        if (!currentQ) return '';
+        const header = `Câu ${currentQ.id}: ${currentQ.prompt}`;
+        if (currentQ.type === 'mcq') {
+          const opts = currentOptions.map((item, idx) => `${String.fromCharCode(65 + idx)}. ${item.data}`);
+          return opts.length > 0 ? `${header}\n${opts.join('\n')}` : header;
+        }
+        if (currentQ.type === 'true_false_study') {
+          const stmts = currentStatements.map((st, idx) => `${idx + 1}. ${st.text} (Đúng / Sai)`);
+          return stmts.length > 0 ? `${header}\n${stmts.join('\n')}` : header;
+        }
+        if (currentQ.type === 'matching') {
+          const lefts = (currentQ.pairs || []).map((p, idx) => `${idx + 1}. ${p.left}`);
+          const rights = shuffledRightItems.map((r, idx) => `${String.fromCharCode(65 + idx)}. ${r}`);
+          return `${header}\nCột A:\n${lefts.join('\n')}\nCột B:\n${rights.join('\n')}`;
+        }
+        if (currentQ.type === 'ordering') {
+          const ord = getOrderingDisplayOrder(currentQ).map((id, idx) => {
+            const it = (currentQ.items || []).find(x => x.id === id);
+            return `${idx + 1}. ${it ? it.text : ''}`;
+          });
+          return ord.length > 0 ? `${header}\n${ord.join('\n')}` : header;
+        }
+        return header;
+      };
+
+      const handleCopyQuestion = async () => {
+        const text = buildPlainQuestionCopyText();
+        if (!text) return;
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
+          SoundFX.tick();
+          setQuestionCopied(true);
+          if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current);
+          copyResetTimerRef.current = setTimeout(() => setQuestionCopied(false), 1600);
+          setShuffleToast('📋 Đã sao chép câu hỏi & các đáp án!');
+        } else {
+          setShuffleToast('⚠️ Trình duyệt chặn clipboard, vui lòng thử lại.');
+        }
       };
 
       const handleChooseOption = (originalIdx) => {
@@ -7579,6 +7656,21 @@
                     )}
 
                     <button
+                      id="copy-question-btn"
+                      type="button"
+                      onClick={handleCopyQuestion}
+                      title="Sao chép nhanh toàn bộ câu hỏi và các phương án"
+                      className={`flex items-center gap-1 px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold apple-press ${
+                        questionCopied
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                          : 'text-slate-600 dark:text-slate-300 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1]'
+                      }`}
+                    >
+                      <span>{questionCopied ? '✓' : '📋'}</span>
+                      <span>{questionCopied ? 'Đã chép' : 'Sao chép'}</span>
+                    </button>
+
+                    <button
                       id="flag-toggle-btn"
                       onClick={() => toggleFlag(currentQ.id)}
                       title="Ghim câu hỏi (Phím F)"
@@ -7612,42 +7704,7 @@
                   </div>
                 </div>
 
-                {/* Question Prompt */}
-                <h3 id="question-prompt-title" className="text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white leading-relaxed mb-5">
-                  <span className="text-[#007AFF] mr-2">Câu {currentQ.id}:</span>
-                  {renderPromptWithHighlightedBlanks(currentQ)}
-                </h3>
-
-                {/* COLLAPSIBLE CLINICAL HANDBOOK HINT */}
-                {(mode !== 'exam' || examSubmitted) && matchedHandbookItems.length > 0 && (
-                  <div className="mb-4 rounded-2xl border border-amber-500/25 bg-amber-500/[0.06] dark:bg-amber-500/[0.1] p-3 text-amber-950 dark:text-amber-100">
-                    <div
-                      onClick={() => setIsHandbookBannerExpanded(v => !v)}
-                      className="flex items-center justify-between cursor-pointer select-none text-xs"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span>💡</span>
-                        <span className="font-bold">Kiến thức liên quan:</span>
-                        <span className="font-medium text-amber-800 dark:text-amber-300">{matchedHandbookItems[0].title}</span>
-                      </div>
-                      <span className="font-semibold text-amber-700 dark:text-amber-300 ml-2 flex-shrink-0">
-                        {isHandbookBannerExpanded ? 'Thu gọn ▲' : 'Xem tóm tắt ▼'}
-                      </span>
-                    </div>
-                    {isHandbookBannerExpanded && (
-                      <div className="mt-2.5 pt-2.5 border-t border-amber-500/20 text-xs space-y-2">
-                        <ul className="list-disc pl-4 space-y-1">
-                          {matchedHandbookItems[0].points.map((pt, i) => <li key={i}>{pt}</li>)}
-                        </ul>
-                        <button onClick={() => setIsHandbookOpen(true)} className="text-[#007AFF] font-semibold hover:underline">
-                          💊 Mở Sổ Tay Lâm Sàng (Phím H) →
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* INLINE NOTE DRAWER */}
+                {/* INLINE NOTE DRAWER (ABOVE QUESTION PROMPT) */}
                 {isNoteOpen && (
                   <div
                     id="inline-note-drawer"
@@ -7691,6 +7748,21 @@
                             )}
                           </button>
                         </div>
+                        {noteTab === 'text' && (
+                          <button
+                            id="note-text-expand-btn"
+                            type="button"
+                            onClick={() => { SoundFX.tick(); setIsTextNoteExpanded(v => !v); }}
+                            title={isTextNoteExpanded ? 'Thu gọn khung ghi chú chữ' : 'Mở rộng khung ghi chú chữ'}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition apple-press ${
+                              isTextNoteExpanded
+                                ? 'bg-[#007AFF] text-white border-[#007AFF]'
+                                : 'bg-white/80 dark:bg-white/[0.08] text-slate-700 dark:text-slate-200 border-black/[0.08] dark:border-white/[0.12] hover:bg-black/[0.05]'
+                            }`}
+                          >
+                            {isTextNoteExpanded ? '⤡ Thu gọn' : '⤢ Mở rộng'}
+                          </button>
+                        )}
                         <span className="flex items-center gap-1.5 text-[11px] text-slate-500">
                           <span className="w-2 h-2 rounded-full bg-[#34C759]"></span>
                           <span>Tự động lưu</span>
@@ -7712,11 +7784,13 @@
                       <>
                         <textarea
                           id="note-textarea"
-                          rows="3"
+                          rows={isTextNoteExpanded ? 12 : 3}
                           value={notes[currentQ.id]?.text || ''}
                           onChange={(e) => handleUpdateNoteText(currentQ.id, e.target.value)}
                           placeholder="Ghi chú kiến thức lâm sàng, viết trực tiếp bằng Apple Pencil (Scribble) hoặc bấm Ctrl+V để dán ảnh..."
-                          className="w-full p-3 rounded-xl text-sm bg-white/80 dark:bg-black/40 border border-black/[0.08] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF]"
+                          className={`w-full p-3 rounded-xl text-sm bg-white/80 dark:bg-black/40 border border-black/[0.08] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all ${
+                            isTextNoteExpanded ? 'min-h-[260px] sm:min-h-[340px] resize-y' : 'min-h-[84px]'
+                          }`}
                         />
                         {notes[currentQ.id]?.sketch && (
                           <div className="mt-3 p-2.5 rounded-xl bg-[#FAF9F5] border border-black/10 flex flex-col sm:flex-row items-start sm:items-center gap-3">
@@ -7785,6 +7859,41 @@
                         </button>
                       )}
                     </div>
+                  </div>
+                )}
+
+                {/* Question Prompt */}
+                <h3 id="question-prompt-title" className="text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white leading-relaxed mb-5">
+                  <span className="text-[#007AFF] mr-2">Câu {currentQ.id}:</span>
+                  {renderPromptWithHighlightedBlanks(currentQ)}
+                </h3>
+
+                {/* COLLAPSIBLE CLINICAL HANDBOOK HINT */}
+                {(mode !== 'exam' || examSubmitted) && matchedHandbookItems.length > 0 && (
+                  <div className="mb-4 rounded-2xl border border-amber-500/25 bg-amber-500/[0.06] dark:bg-amber-500/[0.1] p-3 text-amber-950 dark:text-amber-100">
+                    <div
+                      onClick={() => setIsHandbookBannerExpanded(v => !v)}
+                      className="flex items-center justify-between cursor-pointer select-none text-xs"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span>💡</span>
+                        <span className="font-bold">Kiến thức liên quan:</span>
+                        <span className="font-medium text-amber-800 dark:text-amber-300">{matchedHandbookItems[0].title}</span>
+                      </div>
+                      <span className="font-semibold text-amber-700 dark:text-amber-300 ml-2 flex-shrink-0">
+                        {isHandbookBannerExpanded ? 'Thu gọn ▲' : 'Xem tóm tắt ▼'}
+                      </span>
+                    </div>
+                    {isHandbookBannerExpanded && (
+                      <div className="mt-2.5 pt-2.5 border-t border-amber-500/20 text-xs space-y-2">
+                        <ul className="list-disc pl-4 space-y-1">
+                          {matchedHandbookItems[0].points.map((pt, i) => <li key={i}>{pt}</li>)}
+                        </ul>
+                        <button onClick={() => setIsHandbookOpen(true)} className="text-[#007AFF] font-semibold hover:underline">
+                          💊 Mở Sổ Tay Lâm Sàng (Phím H) →
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
