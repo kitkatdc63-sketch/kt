@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="vi" class="h-full overflow-x-hidden">
+<html lang="vi" class="h-full overflow-x-clip">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -125,8 +125,8 @@
     }
   </style>
 </head>
-<body class="h-full overflow-x-hidden bg-[#F2F2F7] text-slate-900 dark:bg-[#000000] dark:text-slate-100 font-sans antialiased selection:bg-[#007AFF] selection:text-white">
-  <div id="root" class="min-h-full overflow-x-hidden"></div>
+<body class="h-full overflow-x-clip bg-[#F2F2F7] text-slate-900 dark:bg-[#000000] dark:text-slate-100 font-sans antialiased selection:bg-[#007AFF] selection:text-white">
+  <div id="root" class="min-h-full overflow-x-clip"></div>
 
   <script type="text/babel">
     const { useState, useEffect, useRef, useMemo } = React;
@@ -4492,6 +4492,8 @@
       const [questionTimedOut, setQuestionTimedOut] = useState(false);
       const [isTimerModalOpen, setIsTimerModalOpen] = useState(false);
       const [isTimeoutModalOpen, setIsTimeoutModalOpen] = useState(false);
+      const headerRef = useRef(null);
+      const [headerHeight, setHeaderHeight] = useState(112);
       const [tempTimerConfig, setTempTimerConfig] = useState(() => normalizeTimerConfig(timerConfig));
 
       const currentRank = useMemo(() => getRankInfo(gamification.exp || 0), [gamification.exp]);
@@ -4797,11 +4799,30 @@
         }
       }, [practiceIndex, practiceQuestions, mode, currentUser]);
 
+      // --- STICKY HEADER HEIGHT OBSERVER (FOR FLOATING TIMER BAR) ---
+      useEffect(() => {
+        const el = headerRef.current;
+        if (!el) return;
+        const updateHeight = () => {
+          const h = el.getBoundingClientRect().height;
+          if (h > 0) setHeaderHeight(Math.round(h));
+        };
+        updateHeight();
+        if (typeof ResizeObserver !== 'undefined') {
+          const ro = new ResizeObserver(updateHeight);
+          ro.observe(el);
+          return () => ro.disconnect();
+        }
+        window.addEventListener('resize', updateHeight);
+        return () => window.removeEventListener('resize', updateHeight);
+      }, [currentUser, mode]);
+
       // --- PRACTICE DUAL TIMERS (PER-QUESTION + WHOLE-SESSION SIMULTANEOUS) ---
       const prevPracticeQIdRef = useRef(currentQ?.id);
       useEffect(() => {
         if (mode === 'practice' && prevPracticeQIdRef.current !== currentQ?.id) {
           prevPracticeQIdRef.current = currentQ?.id;
+          setIsTimeoutModalOpen(false);
           if (timerConfig.questionEnabled) {
             setQuestionTimerRemaining(timerConfig.questionSeconds || 30);
             setQuestionTimedOut(false);
@@ -4812,15 +4833,15 @@
 
       // 1. Per-question countdown interval (pauses cleanly when question is answered)
       useEffect(() => {
-        if (mode !== 'practice' || !timerConfig.questionEnabled || isQuestionTimerPaused || questionTimedOut) return;
+        if (mode !== 'practice' || !timerConfig.questionEnabled || isQuestionTimerPaused || questionTimedOut || isTimerModalOpen) return;
         if (userAnswers[currentQ?.id] !== undefined) return;
         const interval = setInterval(() => {
           setQuestionTimerRemaining(prev => (prev > 0 ? prev - 1 : 0));
         }, 1000);
         return () => clearInterval(interval);
-      }, [mode, timerConfig.questionEnabled, isQuestionTimerPaused, questionTimedOut, currentQ?.id, userAnswers]);
+      }, [mode, timerConfig.questionEnabled, isQuestionTimerPaused, questionTimedOut, isTimerModalOpen, currentQ?.id, userAnswers]);
 
-      // 1b. Per-question beep & non-blocking timeout reaction
+      // 1b. Per-question beep & timeout modal reaction
       useEffect(() => {
         if (mode !== 'practice' || !timerConfig.questionEnabled) return;
         if (userAnswers[currentQ?.id] !== undefined) return;
@@ -4830,7 +4851,7 @@
         if (questionTimerRemaining === 0 && !questionTimedOut) {
           setQuestionTimedOut(true);
           if (!isMuted) SoundFX.timeoutAlert();
-          setShuffleToast('⏱️ Đã hết thời gian câu này!');
+          setIsTimeoutModalOpen(true);
         }
       }, [questionTimerRemaining, mode, timerConfig.questionEnabled, timerConfig.questionSeconds, timerConfig.soundWarning, isQuestionTimerPaused, questionTimedOut, isMuted, currentQ?.id, userAnswers]);
 
@@ -4840,31 +4861,28 @@
         if (userAnswers[currentQ?.id] !== undefined) return;
         if (safeIndex >= activeQuestions.length - 1) return;
         const autoTimer = setTimeout(() => {
+          setIsTimeoutModalOpen(false);
           setPracticeIndex(prev => Math.min(activeQuestions.length - 1, prev + 1));
         }, 650);
         return () => clearTimeout(autoTimer);
       }, [questionTimedOut, mode, timerConfig.questionEnabled, timerConfig.autoAdvanceOnQuestionTimeout, safeIndex, activeQuestions.length, currentQ?.id, userAnswers]);
 
-      // 2. Whole-session countdown interval (continues running across questions)
+      // 2. Whole-session countdown interval (continues running across questions, no blocking modal)
       useEffect(() => {
-        if (mode !== 'practice' || !timerConfig.sessionEnabled || isSessionTimerPaused || isTimeoutModalOpen) return;
+        if (mode !== 'practice' || !timerConfig.sessionEnabled || isSessionTimerPaused || sessionTimerRemaining <= 0) return;
         const interval = setInterval(() => {
           setSessionTimerRemaining(prev => (prev > 0 ? prev - 1 : 0));
         }, 1000);
         return () => clearInterval(interval);
-      }, [mode, timerConfig.sessionEnabled, isSessionTimerPaused, isTimeoutModalOpen]);
+      }, [mode, timerConfig.sessionEnabled, isSessionTimerPaused, sessionTimerRemaining]);
 
-      // 2b. Whole-session beep & timeout modal reaction
+      // 2b. Whole-session beep warning (no blocking timeout modal)
       useEffect(() => {
         if (mode !== 'practice' || !timerConfig.sessionEnabled) return;
         if (sessionTimerRemaining >= 1 && sessionTimerRemaining <= 10 && !isSessionTimerPaused && timerConfig.soundWarning && !isMuted) {
           SoundFX.timerBeep();
         }
-        if (sessionTimerRemaining === 0 && !isTimeoutModalOpen) {
-          if (!isMuted) SoundFX.timeoutAlert();
-          setIsTimeoutModalOpen(true);
-        }
-      }, [sessionTimerRemaining, mode, timerConfig.sessionEnabled, timerConfig.soundWarning, isSessionTimerPaused, isTimeoutModalOpen, isMuted]);
+      }, [sessionTimerRemaining, mode, timerConfig.sessionEnabled, timerConfig.soundWarning, isSessionTimerPaused, isMuted]);
 
       // --- EXAM TIMER ---
       useEffect(() => {
@@ -6133,14 +6151,54 @@
           ids.forEach(id => delete next[id]);
           return next;
         };
-        setUserAnswers(stripIds);
+        const nextUserAnswers = stripIds(userAnswers);
+        setUserAnswers(nextUserAnswers);
         setBlankInputs(stripIds);
         setTfSelections(stripIds);
         setTfSubmitted(stripIds);
         setCurrentPairs(stripIds);
         setOrderingOrders(stripIds);
         setOrderingSubmitted(stripIds);
+        setShowHint(stripIds);
+        setShowStudyExplanation(stripIds);
         startFilteredPractice(filterList, 0, filterType);
+        if (currentUser && syncKey) {
+          EduCloudSync.push(buildSyncPayload({ userAnswers: nextUserAnswers }), syncKey);
+        }
+      };
+
+      const handleResetFlaggedAnswers = () => {
+        if (mode !== 'practice') return;
+        const flaggedQs = matrixBaseList.filter(q => flagged[q.id]);
+        if (flaggedQs.length === 0) {
+          SoundFX.tick();
+          setShuffleToast('ℹ️ Hiện chưa có câu nào được ghim để làm lại!');
+          return;
+        }
+        if (!window.confirm(`Bạn có chắc chắn muốn xóa đáp án của ${flaggedQs.length} câu đã ghim để làm lại từ đầu không?\n(Trạng thái ghim ★, ghi chú và điểm EXP vẫn được giữ nguyên)`)) return;
+        SoundFX.tick();
+        setSelectedLeft(null);
+        const ids = new Set(flaggedQs.map(q => q.id));
+        const stripIds = (obj) => {
+          const next = { ...obj };
+          ids.forEach(id => delete next[id]);
+          return next;
+        };
+        const nextUserAnswers = stripIds(userAnswers);
+        setUserAnswers(nextUserAnswers);
+        setBlankInputs(stripIds);
+        setTfSelections(stripIds);
+        setTfSubmitted(stripIds);
+        setCurrentPairs(stripIds);
+        setOrderingOrders(stripIds);
+        setOrderingSubmitted(stripIds);
+        setShowHint(stripIds);
+        setShowStudyExplanation(stripIds);
+        startFilteredPractice(flaggedQs, 0, 'flagged');
+        setShuffleToast(`↺ Đã xóa đáp án ${flaggedQs.length} câu đã ghim để làm lại (giữ nguyên ★ ghim & ghi chú)!`);
+        if (currentUser && syncKey) {
+          EduCloudSync.push(buildSyncPayload({ userAnswers: nextUserAnswers }), syncKey);
+        }
       };
 
       // --- EXAM MODE HANDLERS ---
@@ -6586,8 +6644,8 @@
         if (cfg.sessionEnabled) {
           setSessionTimerRemaining((cfg.sessionMinutes || 15) * 60);
           setIsSessionTimerPaused(false);
-          setIsTimeoutModalOpen(false);
         }
+        setIsTimeoutModalOpen(false);
         setIsTimerModalOpen(false);
         SoundFX.tick();
         if (cfg.questionEnabled && cfg.sessionEnabled) {
@@ -6824,9 +6882,9 @@
       }
 
       return (
-        <div className="flex flex-col min-h-screen overflow-x-hidden selection:bg-[#007AFF] selection:text-white">
+        <div className="flex flex-col min-h-screen overflow-x-clip selection:bg-[#007AFF] selection:text-white">
           {/* STICKY LIQUID GLASS HEADER */}
-          <header className="sticky top-0 z-30 glass-surface border-b border-black/[0.06] dark:border-white/[0.08] transition-colors duration-200">
+          <header ref={headerRef} className="sticky top-0 z-30 glass-surface border-b border-black/[0.06] dark:border-white/[0.08] transition-colors duration-200">
             <div className="max-w-7xl mx-auto px-2 sm:px-3 xl:px-5 h-16 flex items-center justify-between gap-1 sm:gap-1.5 xl:gap-4">
               {/* Brand & Attribution */}
               <div className="flex items-center gap-1.5 sm:gap-2 flex-shrink-0 min-w-0">
@@ -6886,10 +6944,10 @@
                     }`}
                   >
                     <span>👤</span>
-                    <span className="hidden sm:inline max-w-[110px] xl:max-w-[140px] 2xl:max-w-[180px] truncate">
-                      {studentName} <span className="hidden xl:inline text-[10px] opacity-75 font-mono">({studentCode})</span>
+                    <span className="hidden lg:inline max-w-[100px] xl:max-w-[120px] 2xl:max-w-[180px] truncate">
+                      {studentName} <span className="hidden 2xl:inline text-[10px] opacity-75 font-mono">({studentCode})</span>
                     </span>
-                    <span className={`text-[9px] transition-transform duration-200 ${isStudentPopoverOpen ? 'rotate-180' : ''}`}>▾</span>
+                    <span className={`hidden min-[380px]:inline text-[9px] transition-transform duration-200 ${isStudentPopoverOpen ? 'rotate-180' : ''}`}>▾</span>
                   </button>
 
                   {/* Student Popover Dropdown */}
@@ -7042,8 +7100,8 @@
 
             {/* Chapter Bar in Practice Mode */}
             {mode === 'practice' && (
-              <div className="border-t border-black/[0.04] dark:border-white/[0.06] px-3 sm:px-6 py-2 overflow-x-auto scrollbar-none">
-                <div className="max-w-7xl mx-auto flex items-center gap-1.5 sm:gap-2">
+              <div className="border-t border-black/[0.04] dark:border-white/[0.06] px-2.5 sm:px-6 py-2 xl:overflow-x-auto scrollbar-none">
+                <div className="max-w-7xl mx-auto flex flex-wrap xl:flex-nowrap items-center gap-1.5 sm:gap-2">
                   <button
                     data-chapter-id="all"
                     onClick={() => handleSelectChapter('all')}
@@ -7494,116 +7552,125 @@
               </div>
             )}
 
+            {/* COMPACT FLOATING STICKY DUAL TIMER PILL (READABLE SIZE) */}
+            {mode === 'practice' && currentQ && (timerConfig.questionEnabled || timerConfig.sessionEnabled) && (
+              <div
+                id="dual-timer-stack"
+                style={{ top: `${headerHeight + 8}px` }}
+                className="sticky z-20 mb-3 ml-auto w-fit max-w-full px-2.5 sm:px-3 py-1.5 rounded-2xl glass-surface border border-black/[0.08] dark:border-white/[0.12] shadow-lg flex flex-wrap items-center justify-end gap-1.5 sm:gap-2"
+              >
+                {timerConfig.sessionEnabled && (
+                  <div
+                    id="session-timer-bar"
+                    role="group"
+                    title="Thời gian toàn bài"
+                    aria-label="Thời gian toàn bài"
+                    className={`px-2 sm:px-2.5 py-1 rounded-xl border inline-flex items-center gap-1.5 transition-colors ${
+                      (sessionTimerRemaining <= 60 && !isSessionTimerPaused) || sessionTimerRemaining <= 0
+                        ? 'bg-rose-500/10 border-rose-500/35'
+                        : 'bg-indigo-500/[0.06] dark:bg-indigo-500/[0.12] border-indigo-500/20'
+                    }`}
+                  >
+                    <span
+                      className={(sessionTimerRemaining <= 60 && !isSessionTimerPaused) || sessionTimerRemaining <= 0 ? 'animate-pulse text-rose-500 text-sm sm:text-base leading-none' : 'text-indigo-500 text-sm sm:text-base leading-none'}
+                      aria-hidden="true"
+                    >
+                      ⏳
+                    </span>
+                    <span className={`font-mono text-sm sm:text-base font-black leading-none tracking-tight whitespace-nowrap ${sessionTimerRemaining <= 60 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
+                      {sessionTimerRemaining <= 0 ? 'Hết giờ' : formatTime(sessionTimerRemaining)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setIsSessionTimerPaused(v => !v)}
+                      title={isSessionTimerPaused ? 'Tiếp tục đồng hồ toàn bài' : 'Tạm dừng đồng hồ toàn bài'}
+                      aria-label={isSessionTimerPaused ? 'Tiếp tục đồng hồ toàn bài' : 'Tạm dừng đồng hồ toàn bài'}
+                      className="px-2 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.15] text-xs font-bold leading-none transition-colors"
+                    >
+                      {isSessionTimerPaused ? '▶️' : '⏸️'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setSessionTimerRemaining((timerConfig.sessionMinutes || 15) * 60); setIsSessionTimerPaused(false); }}
+                      title="Đặt lại đồng hồ toàn bài"
+                      aria-label="Đặt lại đồng hồ toàn bài"
+                      className="px-2 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.15] text-xs font-bold leading-none transition-colors"
+                    >
+                      ↺
+                    </button>
+                  </div>
+                )}
+
+                {timerConfig.sessionEnabled && timerConfig.questionEnabled && (
+                  <span className="hidden sm:inline-block w-px h-5 bg-black/10 dark:bg-white/15" aria-hidden="true" />
+                )}
+
+                {timerConfig.questionEnabled && (
+                  <div
+                    id="question-timer-bar"
+                    role="group"
+                    title="Thời gian câu này"
+                    aria-label="Thời gian câu này"
+                    className={`px-2 sm:px-2.5 py-1 rounded-xl border inline-flex items-center gap-1.5 transition-colors ${
+                      questionTimedOut || (questionTimerRemaining <= 5 && !isQuestionTimerPaused)
+                        ? 'bg-rose-500/10 border-rose-500/35'
+                        : 'bg-black/[0.03] dark:bg-white/[0.05] border-black/[0.05] dark:border-white/[0.08]'
+                    }`}
+                  >
+                    <span
+                      className={questionTimedOut || (questionTimerRemaining <= 5 && !isQuestionTimerPaused) ? 'animate-bounce text-rose-500 text-sm sm:text-base leading-none' : 'text-amber-500 text-sm sm:text-base leading-none'}
+                      aria-hidden="true"
+                    >
+                      ⏱️
+                    </span>
+                    <span className={`font-mono text-sm sm:text-base font-black leading-none tracking-tight whitespace-nowrap ${questionTimedOut || questionTimerRemaining <= 5 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
+                      {questionTimedOut ? 'Hết giờ' : `${questionTimerRemaining}s`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => { setQuestionTimerRemaining(p => p + 15); setQuestionTimedOut(false); setIsTimeoutModalOpen(false); }}
+                      title="Cộng thêm 15 giây cho câu này"
+                      aria-label="Cộng thêm 15 giây cho câu này"
+                      className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-xs font-bold leading-none whitespace-nowrap transition-colors"
+                    >
+                      +15s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsQuestionTimerPaused(v => !v)}
+                      title={isQuestionTimerPaused ? 'Tiếp tục đồng hồ câu' : 'Tạm dừng đồng hồ câu'}
+                      aria-label={isQuestionTimerPaused ? 'Tiếp tục đồng hồ câu' : 'Tạm dừng đồng hồ câu'}
+                      className="px-2 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.15] text-xs font-bold leading-none transition-colors"
+                    >
+                      {isQuestionTimerPaused ? '▶️' : '⏸️'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setQuestionTimerRemaining(timerConfig.questionSeconds || 30); setQuestionTimedOut(false); setIsQuestionTimerPaused(false); setIsTimeoutModalOpen(false); }}
+                      title="Chạy lại đồng hồ câu này"
+                      aria-label="Chạy lại đồng hồ câu này"
+                      className="px-2 py-1 rounded-lg bg-black/[0.05] hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.15] text-xs font-bold leading-none transition-colors"
+                    >
+                      ↺
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => { setTempTimerConfig(normalizeTimerConfig(timerConfig)); setIsTimerModalOpen(true); }}
+                  title="Cài đặt hẹn giờ (Phím T)"
+                  aria-label="Cài đặt hẹn giờ"
+                  className="px-2 py-1.5 rounded-xl bg-black/[0.05] hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.15] text-xs font-bold leading-none transition-colors"
+                >
+                  ⚙️
+                </button>
+              </div>
+            )}
+
             {/* SQUIRCLE QUESTION CARD */}
             {(mode === 'practice' || (mode === 'exam' && (examRunning || examSubmitted)) || (mode === 'spaced' && spacedSessionRunning)) && currentQ && (
               <div key={`${mode}-${currentQ.id}`} className="apple-card rounded-[28px] p-5 sm:p-8 relative transition-colors duration-200">
-                {mode === 'practice' && (timerConfig.questionEnabled || timerConfig.sessionEnabled) && (
-                  <div id="dual-timer-stack" className="mb-4 flex flex-col gap-2">
-                    {timerConfig.sessionEnabled && (
-                      <div
-                        id="session-timer-bar"
-                        className={`px-3 py-2 rounded-2xl border flex items-center gap-2.5 transition-colors ${
-                          sessionTimerRemaining <= 60 && !isSessionTimerPaused
-                            ? 'bg-rose-500/10 border-rose-500/35'
-                            : 'bg-indigo-500/[0.06] dark:bg-indigo-500/[0.12] border-indigo-500/20'
-                        }`}
-                      >
-                        <span className={sessionTimerRemaining <= 60 && !isSessionTimerPaused ? 'animate-pulse text-rose-500 text-sm' : 'text-indigo-500 text-sm'}>⏳</span>
-                        <span className="text-[11px] font-bold uppercase tracking-wide text-indigo-700 dark:text-indigo-300 whitespace-nowrap">Toàn bài</span>
-                        <span className={`font-mono text-xs sm:text-sm font-black whitespace-nowrap min-w-[52px] ${sessionTimerRemaining <= 60 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
-                          {formatTime(sessionTimerRemaining)}
-                        </span>
-                        <div className="flex-1 h-1.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] overflow-hidden min-w-[40px]">
-                          <div
-                            className={`h-full rounded-full transition-all duration-300 ${sessionTimerRemaining <= 60 ? 'bg-rose-500' : 'bg-indigo-500'}`}
-                            style={{ width: `${Math.max(0, Math.min(100, (sessionTimerRemaining / ((timerConfig.sessionMinutes || 15) * 60)) * 100))}%` }}
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setIsSessionTimerPaused(v => !v)}
-                          title={isSessionTimerPaused ? 'Tiếp tục đồng hồ toàn bài' : 'Tạm dừng đồng hồ toàn bài'}
-                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
-                        >
-                          {isSessionTimerPaused ? '▶️' : '⏸️'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => { setSessionTimerRemaining((timerConfig.sessionMinutes || 15) * 60); setIsSessionTimerPaused(false); }}
-                          title="Đặt lại đồng hồ toàn bài"
-                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
-                        >
-                          ↺
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => { setTempTimerConfig(normalizeTimerConfig(timerConfig)); setIsTimerModalOpen(true); }}
-                          title="Cài đặt hẹn giờ"
-                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
-                        >
-                          ⚙️
-                        </button>
-                      </div>
-                    )}
-
-                    {timerConfig.questionEnabled && (
-                      <div
-                        id="question-timer-bar"
-                        className={`px-3 py-2 rounded-2xl border flex items-center gap-2.5 transition-colors ${
-                          questionTimedOut || (questionTimerRemaining <= 5 && !isQuestionTimerPaused)
-                            ? 'bg-rose-500/10 border-rose-500/35'
-                            : 'bg-black/[0.03] dark:bg-white/[0.05] border-black/[0.05] dark:border-white/[0.08]'
-                        }`}
-                      >
-                        <span className={questionTimerRemaining <= 5 && !isQuestionTimerPaused ? 'animate-bounce text-rose-500 text-sm' : 'text-amber-500 text-sm'}>⏱️</span>
-                        <span className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 whitespace-nowrap">Câu này</span>
-                        <span className={`font-mono text-xs sm:text-sm font-black whitespace-nowrap min-w-[44px] ${questionTimedOut || questionTimerRemaining <= 5 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
-                          {questionTimedOut ? 'Hết giờ' : `${questionTimerRemaining}s`}
-                        </span>
-                        <div className="flex-1 h-1.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] overflow-hidden min-w-[40px]">
-                          <div
-                            className={`h-full rounded-full transition-all duration-300 ${questionTimedOut || questionTimerRemaining <= 5 ? 'bg-rose-500' : 'bg-amber-500'}`}
-                            style={{ width: `${Math.max(0, Math.min(100, (questionTimerRemaining / (timerConfig.questionSeconds || 30)) * 100))}%` }}
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => { setQuestionTimerRemaining(p => p + 15); setQuestionTimedOut(false); }}
-                          title="Cộng thêm 15 giây cho câu này"
-                          className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold whitespace-nowrap"
-                        >
-                          +15s
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setIsQuestionTimerPaused(v => !v)}
-                          title={isQuestionTimerPaused ? 'Tiếp tục đồng hồ câu' : 'Tạm dừng đồng hồ câu'}
-                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
-                        >
-                          {isQuestionTimerPaused ? '▶️' : '⏸️'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => { setQuestionTimerRemaining(timerConfig.questionSeconds || 30); setQuestionTimedOut(false); setIsQuestionTimerPaused(false); }}
-                          title="Chạy lại đồng hồ câu này"
-                          className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
-                        >
-                          ↺
-                        </button>
-                        {!timerConfig.sessionEnabled && (
-                          <button
-                            type="button"
-                            onClick={() => { setTempTimerConfig(normalizeTimerConfig(timerConfig)); setIsTimerModalOpen(true); }}
-                            title="Cài đặt hẹn giờ"
-                            className="px-2 py-1 rounded-lg bg-black/[0.05] dark:bg-white/[0.08] text-[11px] font-bold"
-                          >
-                            ⚙️
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
 
                 {/* Card Metadata Header Row */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-4 border-b border-black/[0.05] dark:border-white/[0.06]">
@@ -7703,164 +7770,6 @@
                     </button>
                   </div>
                 </div>
-
-                {/* INLINE NOTE DRAWER (ABOVE QUESTION PROMPT) */}
-                {isNoteOpen && (
-                  <div
-                    id="inline-note-drawer"
-                    className="mb-5 p-4 sm:p-5 rounded-2xl bg-slate-500/[0.04] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.1]"
-                    onPaste={(e) => handlePasteImage(e, currentQ.id)}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3 text-xs">
-                      <span className="font-bold text-slate-800 dark:text-slate-200">
-                        📝 Ghi chú kiến thức (Câu {currentQ.id})
-                      </span>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <div className="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08]">
-                          <button
-                            id="note-tab-text"
-                            type="button"
-                            onClick={() => { SoundFX.tick(); handleSwitchNoteTab('text'); }}
-                            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition ${
-                              noteTab === 'text'
-                                ? 'bg-white dark:bg-[#2C2C2E] text-slate-900 dark:text-white shadow-sm'
-                                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                            }`}
-                          >
-                            <span>⌨️ Chữ & Ảnh</span>
-                            {(notes[currentQ.id]?.text || notes[currentQ.id]?.images?.length > 0) && (
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#007AFF]"></span>
-                            )}
-                          </button>
-                          <button
-                            id="note-tab-sketch"
-                            type="button"
-                            onClick={() => { SoundFX.tick(); handleSwitchNoteTab('sketch'); }}
-                            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition ${
-                              noteTab === 'sketch'
-                                ? 'bg-white dark:bg-[#2C2C2E] text-slate-900 dark:text-white shadow-sm'
-                                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                            }`}
-                          >
-                            <span>✒️ Viết tay vô hạn</span>
-                            {(notes[currentQ.id]?.sketch || notes[currentQ.id]?.sketchVectors?.strokes?.length > 0 || notes[currentQ.id]?.sketchVectors?.legacyBg) && (
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
-                            )}
-                          </button>
-                        </div>
-                        {noteTab === 'text' && (
-                          <button
-                            id="note-text-expand-btn"
-                            type="button"
-                            onClick={() => { SoundFX.tick(); setIsTextNoteExpanded(v => !v); }}
-                            title={isTextNoteExpanded ? 'Thu gọn khung ghi chú chữ' : 'Mở rộng khung ghi chú chữ'}
-                            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition apple-press ${
-                              isTextNoteExpanded
-                                ? 'bg-[#007AFF] text-white border-[#007AFF]'
-                                : 'bg-white/80 dark:bg-white/[0.08] text-slate-700 dark:text-slate-200 border-black/[0.08] dark:border-white/[0.12] hover:bg-black/[0.05]'
-                            }`}
-                          >
-                            {isTextNoteExpanded ? '⤡ Thu gọn' : '⤢ Mở rộng'}
-                          </button>
-                        )}
-                        <span className="flex items-center gap-1.5 text-[11px] text-slate-500">
-                          <span className="w-2 h-2 rounded-full bg-[#34C759]"></span>
-                          <span>Tự động lưu</span>
-                          {lastSyncedTime && <span>• {lastSyncedTime}</span>}
-                        </span>
-                      </div>
-                    </div>
-
-                    {noteTab === 'sketch' ? (
-                      <StylusSketchPad
-                        questionId={currentQ.id}
-                        initialDataUrl={notes[currentQ.id]?.sketch || ''}
-                        initialVectors={notes[currentQ.id]?.sketchVectors || null}
-                        resetNonce={noteResetNonce}
-                        onSaveSketch={(payload) => handleUpdateNoteSketch(currentQ.id, payload)}
-                        onPreview={(src) => setPreviewImage(src)}
-                      />
-                    ) : (
-                      <>
-                        <textarea
-                          id="note-textarea"
-                          rows={isTextNoteExpanded ? 12 : 3}
-                          value={notes[currentQ.id]?.text || ''}
-                          onChange={(e) => handleUpdateNoteText(currentQ.id, e.target.value)}
-                          placeholder="Ghi chú kiến thức lâm sàng, viết trực tiếp bằng Apple Pencil (Scribble) hoặc bấm Ctrl+V để dán ảnh..."
-                          className={`w-full p-3 rounded-xl text-sm bg-white/80 dark:bg-black/40 border border-black/[0.08] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all ${
-                            isTextNoteExpanded ? 'min-h-[260px] sm:min-h-[340px] resize-y' : 'min-h-[84px]'
-                          }`}
-                        />
-                        {notes[currentQ.id]?.sketch && (
-                          <div className="mt-3 p-2.5 rounded-xl bg-[#FAF9F5] border border-black/10 flex flex-col sm:flex-row items-start sm:items-center gap-3">
-                            <img
-                              src={notes[currentQ.id].sketch}
-                              alt="Ghi chú viết tay"
-                              onClick={() => setPreviewImage(notes[currentQ.id].sketch)}
-                              className="w-full sm:w-44 h-24 object-contain rounded-lg bg-white border border-black/5 cursor-zoom-in"
-                            />
-                            <div className="flex-1 text-xs space-y-1.5">
-                              <div className="font-bold text-slate-800">✍️ Đã lưu ghi chú viết tay cho câu {currentQ.id}</div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleSwitchNoteTab('sketch')}
-                                  className="px-3 py-1 rounded-full bg-[#007AFF] text-white font-semibold text-[11px] apple-press"
-                                >
-                                  ✏️ Mở bảng viết tay để sửa
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setPreviewImage(notes[currentQ.id].sketch)}
-                                  className="px-3 py-1 rounded-full bg-black/[0.06] text-slate-700 font-medium text-[11px] apple-press"
-                                >
-                                  🔍 Phóng to
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        )}
-                        {notes[currentQ.id]?.images?.length > 0 && (
-                          <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
-                            {notes[currentQ.id].images.map((src, idx) => (
-                              <div key={idx} className="relative group rounded-xl overflow-hidden border border-black/10 aspect-video">
-                                <img src={src} alt="Ghi chú ảnh" onClick={() => setPreviewImage(src)} className="w-full h-full object-cover cursor-zoom-in" />
-                                <button
-                                  onClick={() => handleDeleteImage(currentQ.id, idx)}
-                                  className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/60 hover:bg-[#FF3B30] text-white text-xs flex items-center justify-center"
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    )}
-
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2">
-                        {noteTab === 'text' && (
-                          <>
-                            <button
-                              onClick={() => fileInputRef.current?.click()}
-                              className="px-3 py-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] font-medium apple-press"
-                            >
-                              📎 Thêm ảnh từ máy
-                            </button>
-                            <input type="file" ref={fileInputRef} accept="image/*" multiple onChange={(e) => handleUploadImageFile(e, currentQ.id)} className="hidden" />
-                          </>
-                        )}
-                      </div>
-                      {hasNoteContent(notes[currentQ.id]) && (
-                        <button onClick={() => handleDeleteNote(currentQ.id)} className="text-[#FF3B30] hover:underline text-[11px] font-medium">
-                          Xóa toàn bộ ghi chú câu này
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
 
                 {/* Question Prompt */}
                 <h3 id="question-prompt-title" className="text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white leading-relaxed mb-5">
@@ -8656,6 +8565,164 @@
                     </div>
                   </div>
                 )}
+
+                {/* INLINE NOTE DRAWER (BELOW ANSWER SECTION) */}
+                {isNoteOpen && (
+                  <div
+                    id="inline-note-drawer"
+                    className="mt-6 p-4 sm:p-5 rounded-2xl bg-slate-500/[0.04] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.1]"
+                    onPaste={(e) => handlePasteImage(e, currentQ.id)}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3 text-xs">
+                      <span className="font-bold text-slate-800 dark:text-slate-200">
+                        📝 Ghi chú kiến thức (Câu {currentQ.id})
+                      </span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <div className="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08]">
+                          <button
+                            id="note-tab-text"
+                            type="button"
+                            onClick={() => { SoundFX.tick(); handleSwitchNoteTab('text'); }}
+                            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition ${
+                              noteTab === 'text'
+                                ? 'bg-white dark:bg-[#2C2C2E] text-slate-900 dark:text-white shadow-sm'
+                                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            <span>⌨️ Chữ & Ảnh</span>
+                            {(notes[currentQ.id]?.text || notes[currentQ.id]?.images?.length > 0) && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#007AFF]"></span>
+                            )}
+                          </button>
+                          <button
+                            id="note-tab-sketch"
+                            type="button"
+                            onClick={() => { SoundFX.tick(); handleSwitchNoteTab('sketch'); }}
+                            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition ${
+                              noteTab === 'sketch'
+                                ? 'bg-white dark:bg-[#2C2C2E] text-slate-900 dark:text-white shadow-sm'
+                                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            <span>✒️ Viết tay vô hạn</span>
+                            {(notes[currentQ.id]?.sketch || notes[currentQ.id]?.sketchVectors?.strokes?.length > 0 || notes[currentQ.id]?.sketchVectors?.legacyBg) && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#34C759]"></span>
+                            )}
+                          </button>
+                        </div>
+                        {noteTab === 'text' && (
+                          <button
+                            id="note-text-expand-btn"
+                            type="button"
+                            onClick={() => { SoundFX.tick(); setIsTextNoteExpanded(v => !v); }}
+                            title={isTextNoteExpanded ? 'Thu gọn khung ghi chú chữ' : 'Mở rộng khung ghi chú chữ'}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition apple-press ${
+                              isTextNoteExpanded
+                                ? 'bg-[#007AFF] text-white border-[#007AFF]'
+                                : 'bg-white/80 dark:bg-white/[0.08] text-slate-700 dark:text-slate-200 border-black/[0.08] dark:border-white/[0.12] hover:bg-black/[0.05]'
+                            }`}
+                          >
+                            {isTextNoteExpanded ? '⤡ Thu gọn' : '⤢ Mở rộng'}
+                          </button>
+                        )}
+                        <span className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                          <span className="w-2 h-2 rounded-full bg-[#34C759]"></span>
+                          <span>Tự động lưu</span>
+                          {lastSyncedTime && <span>• {lastSyncedTime}</span>}
+                        </span>
+                      </div>
+                    </div>
+
+                    {noteTab === 'sketch' ? (
+                      <StylusSketchPad
+                        questionId={currentQ.id}
+                        initialDataUrl={notes[currentQ.id]?.sketch || ''}
+                        initialVectors={notes[currentQ.id]?.sketchVectors || null}
+                        resetNonce={noteResetNonce}
+                        onSaveSketch={(payload) => handleUpdateNoteSketch(currentQ.id, payload)}
+                        onPreview={(src) => setPreviewImage(src)}
+                      />
+                    ) : (
+                      <>
+                        <textarea
+                          id="note-textarea"
+                          rows={isTextNoteExpanded ? 12 : 3}
+                          value={notes[currentQ.id]?.text || ''}
+                          onChange={(e) => handleUpdateNoteText(currentQ.id, e.target.value)}
+                          placeholder="Ghi chú kiến thức lâm sàng, viết trực tiếp bằng Apple Pencil (Scribble) hoặc bấm Ctrl+V để dán ảnh..."
+                          className={`w-full p-3 rounded-xl text-sm bg-white/80 dark:bg-black/40 border border-black/[0.08] dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF] transition-all ${
+                            isTextNoteExpanded ? 'min-h-[260px] sm:min-h-[340px] resize-y' : 'min-h-[84px]'
+                          }`}
+                        />
+                        {notes[currentQ.id]?.sketch && (
+                          <div className="mt-3 p-2.5 rounded-xl bg-[#FAF9F5] border border-black/10 flex flex-col sm:flex-row items-start sm:items-center gap-3">
+                            <img
+                              src={notes[currentQ.id].sketch}
+                              alt="Ghi chú viết tay"
+                              onClick={() => setPreviewImage(notes[currentQ.id].sketch)}
+                              className="w-full sm:w-44 h-24 object-contain rounded-lg bg-white border border-black/5 cursor-zoom-in"
+                            />
+                            <div className="flex-1 text-xs space-y-1.5">
+                              <div className="font-bold text-slate-800">✍️ Đã lưu ghi chú viết tay cho câu {currentQ.id}</div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchNoteTab('sketch')}
+                                  className="px-3 py-1 rounded-full bg-[#007AFF] text-white font-semibold text-[11px] apple-press"
+                                >
+                                  ✏️ Mở bảng viết tay để sửa
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewImage(notes[currentQ.id].sketch)}
+                                  className="px-3 py-1 rounded-full bg-black/[0.06] text-slate-700 font-medium text-[11px] apple-press"
+                                >
+                                  🔍 Phóng to
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        {notes[currentQ.id]?.images?.length > 0 && (
+                          <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            {notes[currentQ.id].images.map((src, idx) => (
+                              <div key={idx} className="relative group rounded-xl overflow-hidden border border-black/10 aspect-video">
+                                <img src={src} alt="Ghi chú ảnh" onClick={() => setPreviewImage(src)} className="w-full h-full object-cover cursor-zoom-in" />
+                                <button
+                                  onClick={() => handleDeleteImage(currentQ.id, idx)}
+                                  className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/60 hover:bg-[#FF3B30] text-white text-xs flex items-center justify-center"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        {noteTab === 'text' && (
+                          <>
+                            <button
+                              onClick={() => fileInputRef.current?.click()}
+                              className="px-3 py-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] font-medium apple-press"
+                            >
+                              📎 Thêm ảnh từ máy
+                            </button>
+                            <input type="file" ref={fileInputRef} accept="image/*" multiple onChange={(e) => handleUploadImageFile(e, currentQ.id)} className="hidden" />
+                          </>
+                        )}
+                      </div>
+                      {hasNoteContent(notes[currentQ.id]) && (
+                        <button onClick={() => handleDeleteNote(currentQ.id)} className="text-[#FF3B30] hover:underline text-[11px] font-medium">
+                          Xóa toàn bộ ghi chú câu này
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </main>
@@ -8731,9 +8798,9 @@
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 my-2 rounded-2xl bg-black/[0.03] dark:bg-white/[0.04] text-xs">
                     <span className="font-semibold">Đang lọc: <strong>{displayedQuestions.length}</strong> câu</span>
                     <div className="flex items-center gap-2">
-                      {matrixFilter === 'wrong' && mode === 'practice' && (
+                      {(matrixFilter === 'wrong' || matrixFilter === 'flagged') && mode === 'practice' && (
                         <button
-                          onClick={() => handleResetFilteredAnswers(displayedQuestions, matrixFilter)}
+                          onClick={() => matrixFilter === 'flagged' ? handleResetFlaggedAnswers() : handleResetFilteredAnswers(displayedQuestions, matrixFilter)}
                           className="px-3 py-1 rounded-full bg-rose-500/15 text-rose-600 font-semibold"
                         >
                           ↺ Xóa đáp án & làm lại
@@ -8908,6 +8975,20 @@
                         className="px-3.5 py-1.5 rounded-full bg-amber-500/12 hover:bg-amber-500/22 text-amber-700 dark:text-amber-300 border border-amber-500/25 font-semibold apple-press"
                       >
                         {matrixChapterFilter !== 'all' ? `↺ Làm lại Bài ${matrixChapterFilter}` : '↺ Làm lại từng bài'}
+                      </button>
+                    )}
+                    {mode === 'practice' && (
+                      <button
+                        id="reset-flagged-btn"
+                        type="button"
+                        onClick={handleResetFlaggedAnswers}
+                        className={`px-3.5 py-1.5 rounded-full border font-semibold apple-press transition ${
+                          countFlagged > 0
+                            ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 border-amber-500/30'
+                            : 'bg-black/[0.04] dark:bg-white/[0.06] text-slate-400 dark:text-slate-500 border-black/[0.06] dark:border-white/[0.08]'
+                        }`}
+                      >
+                        ★ Làm lại câu đã ghim ({countFlagged})
                       </button>
                     )}
                     {mode === 'practice' && (
@@ -9112,21 +9193,21 @@
           )}
 
           {isTimerModalOpen && (
-            <div id="timer-settings-modal" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
+            <div id="timer-settings-modal" className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
               <div className="apple-card rounded-[28px] max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-3.5 text-xs max-h-[90vh] overflow-y-auto">
                 <div className="flex items-center justify-between pb-3 border-b border-black/[0.06] dark:border-white/[0.08]">
                   <div>
                     <h3 className="text-base font-bold">⏱️ Cài Đặt Hẹn Giờ Kép (Luyện tập)</h3>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Có thể bật song song 2 khung xếp dọc trên/dưới</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Có thể bật song song 2 đồng hồ hiển thị gọn trên thanh nổi góc phải</p>
                   </div>
                   <button type="button" onClick={() => setIsTimerModalOpen(false)} className="w-8 h-8 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-bold">✕</button>
                 </div>
 
-                {/* Card 1 (Top): Whole-session timer */}
+                {/* Card 1: Whole-session timer */}
                 <div className={`p-3.5 rounded-2xl border space-y-2.5 transition-colors ${tempTimerConfig.sessionEnabled ? 'bg-indigo-500/[0.07] border-indigo-500/35' : 'bg-black/[0.025] dark:bg-white/[0.04] border-black/[0.06] dark:border-white/[0.08]'}`}>
                   <label className="flex items-center justify-between cursor-pointer">
                     <div>
-                      <span className="font-bold text-sm block">⏳ Hẹn giờ toàn bộ bài làm (bên trên)</span>
+                      <span className="font-bold text-sm block">⏳ Hẹn giờ toàn bộ bài làm</span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">Đếm liên tục qua mọi câu hỏi</span>
                     </div>
                     <input
@@ -9167,11 +9248,11 @@
                   )}
                 </div>
 
-                {/* Card 2 (Bottom): Per-question timer */}
+                {/* Card 2: Per-question timer */}
                 <div className={`p-3.5 rounded-2xl border space-y-2.5 transition-colors ${tempTimerConfig.questionEnabled ? 'bg-amber-500/[0.07] border-amber-500/35' : 'bg-black/[0.025] dark:bg-white/[0.04] border-black/[0.06] dark:border-white/[0.08]'}`}>
                   <label className="flex items-center justify-between cursor-pointer">
                     <div>
-                      <span className="font-bold text-sm block">⏱️ Hẹn giờ từng câu (bên dưới)</span>
+                      <span className="font-bold text-sm block">⏱️ Hẹn giờ từng câu</span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">Tự đặt lại mỗi khi sang câu mới</span>
                     </div>
                     <input
@@ -9241,22 +9322,51 @@
           )}
 
           {isTimeoutModalOpen && (
-            <div id="session-timeout-modal" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
+            <div id="question-timeout-modal" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-md">
               <div className="apple-card rounded-3xl max-w-sm w-full p-6 text-center shadow-2xl space-y-4">
-                <div className="text-4xl">⏰</div>
+                <div className="text-4xl">⏱️</div>
                 <div>
-                  <h3 className="text-lg font-bold">Đã Hết Thời Gian Toàn Bài!</h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Thời gian phiên luyện tập của bạn đã kết thúc.</p>
+                  <h3 className="text-lg font-bold">Đã Hết Thời Gian Câu Này!</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Thời gian trả lời câu {currentQ ? `#${currentQ.id}` : 'hiện tại'} đã kết thúc.
+                  </p>
                 </div>
                 <div className="flex flex-col gap-2 text-xs">
-                  <button type="button" onClick={() => { setSessionTimerRemaining(300); setIsTimeoutModalOpen(false); }} className="py-2.5 rounded-full bg-emerald-500 text-white font-bold">+5 phút làm tiếp</button>
-                  <button type="button" onClick={() => { setSessionTimerRemaining((timerConfig.sessionMinutes || 15) * 60); setIsTimeoutModalOpen(false); }} className="py-2.5 rounded-full bg-indigo-500 text-white font-bold">↺ Chạy lại từ đầu ({timerConfig.sessionMinutes}p)</button>
-                  <button type="button" onClick={() => {
-                    const nextCfg = normalizeTimerConfig({ ...timerConfig, sessionEnabled: false });
-                    setTimerConfig(nextCfg);
-                    try { localStorage.setItem(SK.timerSettings, JSON.stringify(nextCfg)); } catch (e) {}
-                    setIsTimeoutModalOpen(false);
-                  }} className="py-2.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-semibold">Tắt hẹn giờ toàn bài</button>
+                  <button
+                    type="button"
+                    onClick={() => { setQuestionTimerRemaining(p => p + 15); setQuestionTimedOut(false); setIsQuestionTimerPaused(false); setIsTimeoutModalOpen(false); }}
+                    className="py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-600 text-white font-bold apple-press"
+                  >
+                    +15 giây làm tiếp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setQuestionTimerRemaining(timerConfig.questionSeconds || 30); setQuestionTimedOut(false); setIsQuestionTimerPaused(false); setIsTimeoutModalOpen(false); }}
+                    className="py-2.5 rounded-full bg-indigo-500 hover:bg-indigo-600 text-white font-bold apple-press"
+                  >
+                    ↺ Chạy lại câu này ({timerConfig.questionSeconds || 30}s)
+                  </button>
+                  {safeIndex < activeQuestions.length - 1 && (
+                    <button
+                      type="button"
+                      onClick={() => { setIsTimeoutModalOpen(false); handleNext(); }}
+                      className="py-2.5 rounded-full bg-[#007AFF] hover:bg-[#0062cc] text-white font-bold apple-press"
+                    >
+                      Sang câu tiếp theo →
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextCfg = normalizeTimerConfig({ ...timerConfig, questionEnabled: false });
+                      setTimerConfig(nextCfg);
+                      try { localStorage.setItem(SK.timerSettings, JSON.stringify(nextCfg)); } catch (e) {}
+                      setIsTimeoutModalOpen(false);
+                    }}
+                    className="py-2.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] font-semibold apple-press"
+                  >
+                    Tắt hẹn giờ câu
+                  </button>
                 </div>
               </div>
             </div>
